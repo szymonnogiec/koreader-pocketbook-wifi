@@ -5,12 +5,14 @@
 local Device = require("device")
 if Device:hasWifiManager() or not Device:hasWifiToggle() then return end
 
+local InfoMessage = require("ui/widget/infomessage")
 local NetworkMgr = require("ui/network/manager")
 local PluginLoader = require("pluginloader")
 local UIManager = require("ui/uimanager")
 local band = require("bit").band
 local logger = require("logger")
 local userpatch = require("userpatch")
+local _ = require("gettext")
 
 local cycle
 local finishing_cycle = false
@@ -40,13 +42,31 @@ local function completeAction(action, err)
     end
 end
 
+local function closeConnectInfo(current)
+    if current.info and UIManager:isWidgetShown(current.info) then UIManager:close(current.info) end
+    current.info = nil
+end
+
+local function holdStandby(current)
+    if current.suspend then return end
+    current.suspend = true
+    UIManager:preventStandby()
+end
+
+local function startCycle(source, owns_wifi)
+    cycle = { owns_wifi = owns_wifi, waiting = {}, coordinators = {} }
+    if source == "suspend" then holdStandby(cycle) end
+    return cycle
+end
+
 local function clearCycle()
     local previous = cycle
     if not previous then return end
     cycle = nil
     UIManager:unschedule(finishWhenIdle)
-    NetworkMgr:clearBeforeActionFlag()
-    if previous.info and UIManager:isWidgetShown(previous.info) then UIManager:close(previous.info) end
+    if previous.suspend then UIManager:allowStandby() end
+    if previous.owns_wifi then NetworkMgr:clearBeforeActionFlag() end
+    closeConnectInfo(previous)
     for _, action in ipairs(previous.waiting) do completeAction(action, "offline") end
 end
 
@@ -63,7 +83,7 @@ finishWhenIdle = function()
 
     -- The radio may still be powered after suspend cleared the core's
     -- before-action flag or after the device lost its association.
-    local powered = radioIsOn()
+    local powered = cycle.owns_wifi and radioIsOn()
     clearCycle()
     if not powered then return end
 
@@ -103,13 +123,14 @@ local function installTurnOffHook()
 end
 
 local function withWifi(source, action)
-    if cycle and source == "suspend" then cycle.suspend = true end
+    if cycle and source == "suspend" then holdStandby(cycle) end
     if NetworkMgr:isConnected() then
+        if not cycle and source == "suspend" then startCycle(source, false) end
         if cycle then scheduleOff() end
         if action then return action.run() end
         return
     end
-    if cycle then
+    if cycle and cycle.connecting then
         if action then table.insert(cycle.waiting, action) end
         return
     end
@@ -117,39 +138,61 @@ local function withWifi(source, action)
         if action then completeAction(action, "offline") end
         return
     end
-    if G_reader_settings:readSetting("wifi_enable_action") ~= "turn_on" or radioIsOn() then
+    if G_reader_settings:readSetting("wifi_enable_action") ~= "turn_on" then
         if action then return action.run() end
         return
     end
 
-    local started = { suspend = source == "suspend", waiting = {}, coordinators = {} }
-    cycle = started
+    local owns_wifi = (cycle and cycle.owns_wifi) or not radioIsOn()
+    if not owns_wifi and not action then return end
+    clearCycle()
+    local started = startCycle(source, owns_wifi)
+    started.connecting = true
     if action then table.insert(started.waiting, action) end
     logger.info("BookOrbit Wi-Fi: connecting for", source)
-    local info = NetworkMgr:beforeWifiAction(function()
+    local function connected()
         if cycle ~= started then return end
+        started.connecting = false
+        closeConnectInfo(started)
         -- Run manual syncs only after the connection is ready. This way
         -- the outbox and the book sync cannot start competing connects.
         local actions = started.waiting
         started.waiting = {}
         for _, waiting in ipairs(actions) do completeAction(waiting) end
         if cycle == started then scheduleOff() end
-    end)
-    if cycle == started then
-        started.info = type(info) == "table" and info or nil
-        scheduleOff()
     end
+    if action then
+        started.info = InfoMessage:new{ text = _("Connecting to Wi-Fi…") }
+        UIManager:show(started.info)
+        UIManager:forceRePaint()
+        NetworkMgr:enableWifi(connected, true)
+    else
+        local info = NetworkMgr:beforeWifiAction(connected)
+        if cycle == started and started.connecting and type(info) == "table" then started.info = info end
+    end
+    if cycle == started then scheduleOff() end
 end
 
 local function wrapManualAction(plugin, name, requires_book)
     local original = plugin[name]
-    if type(original) ~= "function" then return end
+    local metatable = getmetatable(original)
+    -- KOReader wraps on* handlers in callable HandlerSandbox tables.
+    if type(original) ~= "function" and (type(metatable) ~= "table" or type(metatable.__call) ~= "function") then
+        return
+    end
     plugin[name] = function(self, opts)
         local document = self.ui and self.ui.document
         if not self:isLoggedIn() or (requires_book and not document) then
             return original(self, opts)
         end
-        local on_error = type(opts) == "table" and opts.on_done or nil
+        local on_done = type(opts) == "table" and opts.on_done or nil
+        local function onError(reason)
+            if type(on_done) == "function" then
+                on_done(reason)
+            elseif reason == "offline" then
+                UIManager:show(InfoMessage:new{ text = _("Error connecting to the network"), timeout = 3 })
+            end
+        end
         return withWifi("manual sync", {
             run = function()
                 local current_document = self.ui and self.ui.document
@@ -157,9 +200,9 @@ local function wrapManualAction(plugin, name, requires_book)
                         and (not requires_book or current_document == document) then
                     return original(self, opts)
                 end
-                if type(on_error) == "function" then on_error("changed") end
+                onError("changed")
             end,
-            on_error = on_error,
+            on_error = onError,
         })
     end
 end
