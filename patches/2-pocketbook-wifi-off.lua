@@ -2,10 +2,9 @@
 Actually power off Wi-Fi on PocketBook (koreader/koreader#12705).
 
 Stock turnOffWifi() only calls NetDisconnect(), which drops the connection
-but leaves the radio powered — the system status bar still shows Wi-Fi after
-quitting KOReader and the battery drains overnight. Do the full teardown
-instead: NetDisconnect() -> netagent net off -> WiFiPower(0)
--> netagent wifi off.
+but can leave the radio powered. Disconnect, call WiFiPower(0) and run
+netagent wifi off. The network service remains available for the next
+connection. netagent net off disables the service globally.
 
 The final `netagent wifi off` matters on units where WiFiPower(0) alone can
 leave the radio up (reported by Mark31415 in issue #1); on others (e.g. Era
@@ -17,6 +16,7 @@ if not Device:isPocketBook() then return end
 
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
+local time = require("ui/time")
 local userpatch = require("userpatch")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
@@ -29,6 +29,7 @@ if not ok then
 end
 
 local NETAGENT = "/ebrmain/bin/netagent"
+local now = time.boottime_or_monotonic
 
 -- keepWifiAlive is a local inside the stock initNetworkManager; fish it out
 -- so we unschedule the same closure the stock code schedules.
@@ -39,18 +40,17 @@ function NetworkMgr:turnOffWifi(complete_callback)
         UIManager:unschedule(keepWifiAlive)
     end
 
+    local started_at = now()
     inkview.NetDisconnect()
-    local has_netagent = lfs.attributes(NETAGENT, "mode") == "file"
-    if has_netagent then
-        os.execute(NETAGENT .. " net off")
-    end
+    local disconnected_at = now()
     inkview.WiFiPower(0)
-    if has_netagent then
+    if lfs.attributes(NETAGENT, "mode") == "file" then
         os.execute(NETAGENT .. " wifi off")
     end
 
-    logger.info("wifi-off patch: radio powered down, QueryNetwork =",
-        inkview.QueryNetwork())
+    logger.info("PocketBook Wi-Fi: radio-off calls completed in", time.to_s(now() - started_at),
+        "seconds, disconnect took", time.to_s(disconnected_at - started_at),
+        "seconds, QueryNetwork =", inkview.QueryNetwork())
 
     if complete_callback then
         complete_callback()
