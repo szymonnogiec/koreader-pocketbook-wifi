@@ -1,6 +1,7 @@
 -- Based on Lomig's BookOrbit lifecycle-outbox patch.
 -- A connection belongs to the sync that started it, across Reader and
--- FileManager instances. Reading and background pulls never wake Wi-Fi.
+-- FileManager instances. Closing a book or the cover pushes; opening a book
+-- or the cover pulls. Page turns never wake Wi-Fi.
 
 local Device = require("device")
 if Device:hasWifiManager() or not Device:hasWifiToggle() then return end
@@ -54,7 +55,7 @@ local function holdStandby(current)
 end
 
 local function startCycle(source, owns_wifi)
-    cycle = { owns_wifi = owns_wifi, waiting = {}, coordinators = {} }
+    cycle = { source = source, owns_wifi = owns_wifi, waiting = {}, coordinators = {} }
     if source == "suspend" then holdStandby(cycle) end
     return cycle
 end
@@ -173,6 +174,14 @@ local function withWifi(source, action)
     if cycle == started then scheduleOff() end
 end
 
+-- Opening a book or the cover: connect, and BookOrbit's NetworkConnected
+-- handler pulls the position and drains the outbox. A put-away cycle that is
+-- still connecting keeps its connection for this pull.
+local function connectForPull(source)
+    if not (cycle and cycle.connecting) then withWifi(source) end
+    if cycle then cycle.pull = true end
+end
+
 local function showNetworkError(reason)
     if reason == "offline" then
         UIManager:show(InfoMessage:new{ text = _("Error connecting to the network"), timeout = 3 })
@@ -267,13 +276,23 @@ local function patchPlugin(plugin)
 
     function plugin:shouldSkipAutoSyncOffline(event)
         if event == "network_disconnecting" and finishing_cycle then return true end
-        return not NetworkMgr:isConnected()
+        if NetworkMgr:isConnected() then return false end
+        if (event == "reader_ready" or event == "resume") and self:isLoggedIn()
+                and self.ui and self.ui.document then
+            connectForPull(event)
+        end
+        return true
     end
 
     -- A pull can be queued while online and run after the radio was turned off.
     local original_pull = plugin.requestProgressPull
     function plugin:requestProgressPull(ensure_networking, interactive, source, ...)
         if source == "reader_ready" or source == "resume" then ensure_networking = false end
+        -- A put-away sync has no use for the remote position.
+        if source == "network_connected" and cycle and not cycle.pull
+                and (cycle.source == "suspend" or cycle.source == "close") then
+            return
+        end
         return original_pull(self, ensure_networking, interactive, source, ...)
     end
     for _, name in ipairs({ "getProgress", "updateProgress" }) do

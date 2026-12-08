@@ -1,6 +1,11 @@
 -- Based on Lomig's PocketBook silent-connect patch.
 -- NetConnectSilent can block the InkPad 4 for 20-28 seconds per call.
--- Run the known-network netagent commands in a cancellable worker instead.
+-- Run the known-network netagent commands in background workers instead.
+--
+-- Workers are not killed when an attempt ends: SIGKILL can stop netagent
+-- halfway through its work. A pending association is left to the turn-off
+-- sequence. Only an association still running a minute later is killed, so
+-- a stuck one cannot block later attempts.
 
 local Device = require("device")
 if not Device:isPocketBook() or not Device:hasWifiToggle() then return end
@@ -10,6 +15,7 @@ local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local time = require("ui/time")
 local ffiutil = require("ffi/util")
+local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local userpatch = require("userpatch")
 
@@ -22,60 +28,105 @@ end
 local NETAGENT = "/ebrmain/bin/netagent"
 local CONNECT_LOG = DataStorage:getDataDir() .. "/wifi-connect.log"
 local LOG_REDIRECT = " >> '" .. CONNECT_LOG:gsub("'", "'\\''") .. "' 2>&1"
+local LOG_LIMIT = 64 * 1024
 local now = time.boottime_or_monotonic
 local BACKGROUND_TIMEOUT = 10
 local INTERACTIVE_TIMEOUT = 15
 local STARTUP_GRACE = time.s(1)
 local RETRY_DELAY = time.s(4)
+local STALE_WORKER = time.s(60)
 local POLL_SECONDS = 0.5
+local REAP_SECONDS = 2
 
 local originalTurnOn = NetworkMgr.turnOnWifi
 local originalTurnOff = NetworkMgr.turnOffWifi
 local keepWifiAlive = userpatch.getUpValue(originalTurnOn, "keepWifiAlive")
 local workers = {}
 local poll_connection
+local reaping = false
 
-local function startWorker(args)
+local function appendLog(...)
+    local log = io.open(CONNECT_LOG, "a")
+    if not log then return end
+    log:write(os.date("[%H:%M:%S] "), table.concat({ ... }, " "), "\n")
+    log:close()
+end
+
+local function startProcess(command)
     local pid, err = ffiutil.runInSubProcess(function()
-        local status = os.execute("exec " .. NETAGENT .. " " .. args .. LOG_REDIRECT)
+        local status = os.execute(command)
         local log = io.open(CONNECT_LOG, "a")
         if log then
-            log:write(args, " exited with status ", tostring(status), "\n")
+            local name = command:match("netagent ([%w_ ]-)%s*>>") or command
+            log:write(name, " exited with status ", tostring(status), "\n")
             log:close()
         end
     end)
-    if pid then
-        workers[args] = pid
-    else
-        logger.warn("PocketBook Wi-Fi: could not start netagent", args, err)
+    if not pid then logger.warn("PocketBook Wi-Fi: could not start", command, err) end
+    return pid
+end
+
+local function reapWorkers()
+    for args, worker in pairs(workers) do
+        if ffiutil.isSubProcessDone(worker.pid) then workers[args] = nil end
+    end
+    reaping = next(workers) ~= nil
+    if reaping then UIManager:scheduleIn(REAP_SECONDS, reapWorkers) end
+end
+
+local function track(args, pid)
+    workers[args] = { pid = pid, started_at = now() }
+    if not reaping then
+        reaping = true
+        UIManager:scheduleIn(REAP_SECONDS, reapWorkers)
     end
 end
 
 local function workerRunning(args)
-    local pid = workers[args]
-    if pid and ffiutil.isSubProcessDone(pid) then
+    local worker = workers[args]
+    if worker and ffiutil.isSubProcessDone(worker.pid) then
         workers[args] = nil
         return false
     end
-    return pid ~= nil
+    return worker ~= nil
 end
 
-local function reapWorker(pid)
-    if not ffiutil.isSubProcessDone(pid) then
-        UIManager:scheduleIn(POLL_SECONDS, reapWorker, pid)
+local function runningWorkers()
+    local names = {}
+    for args in pairs(workers) do
+        if workerRunning(args) then table.insert(names, args) end
     end
+    return #names > 0 and table.concat(names, ", ") or "none"
 end
 
-local function stopConnection()
+-- Start a netagent command unless an earlier one is still running.
+-- net on may stay resident as the agent and is never killed. An association
+-- still running after STALE_WORKER is assumed stuck.
+local function ensureWorker(args)
+    local worker = workers[args]
+    if worker and workerRunning(args) then
+        if args == "net on" or now() - worker.started_at < STALE_WORKER then return end
+        appendLog("killing", args, "after", time.to_s(now() - worker.started_at), "seconds")
+        logger.warn("PocketBook Wi-Fi: killing a stale netagent", args)
+        ffiutil.terminateSubProcess(worker.pid)
+        workers[args] = nil
+    end
+    local pid = startProcess("exec " .. NETAGENT .. " " .. args .. LOG_REDIRECT)
+    if pid then track(args, pid) end
+end
+
+-- Record the state of the network stack next to the netagent output.
+local function dumpNetworkState()
+    local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc|dhcp' | grep -v grep;"
+        .. " ls /sys/class/net; timeout 5 " .. NETAGENT .. " status; }" .. LOG_REDIRECT)
+    if pid then track("state dump", pid) end
+end
+
+local function stopPolling()
     if poll_connection then
         UIManager:unschedule(poll_connection)
         poll_connection = nil
     end
-    for _, pid in pairs(workers) do
-        ffiutil.terminateSubProcess(pid)
-        reapWorker(pid)
-    end
-    workers = {}
 end
 
 local function abortConnection(manager)
@@ -90,21 +141,28 @@ local function abortConnection(manager)
 end
 
 function NetworkMgr:turnOffWifi(...)
-    stopConnection()
+    stopPolling()
+    local running = runningWorkers()
+    if running ~= "none" then
+        logger.info("PocketBook Wi-Fi: turning off while netagent is running:", running)
+        appendLog("turning off, still running:", running)
+    end
     return originalTurnOff(self, ...)
 end
 
 function NetworkMgr:turnOnWifi(complete_callback, interactive)
-    stopConnection()
-    local log = io.open(CONNECT_LOG, "w")
-    if log then log:close() end
+    stopPolling()
+    local size = lfs.attributes(CONNECT_LOG, "size")
+    if size and size > LOG_LIMIT then os.remove(CONNECT_LOG) end
+    appendLog("=== connecting,", interactive and "interactive" or "background",
+        "running:", runningWorkers())
     -- Suspend is dispatched after waiting for input. The UI's last tick
     -- can be seconds old by the time the cover event starts a connection.
     local started_at = now()
     local timeout = time.s(interactive and INTERACTIVE_TIMEOUT or BACKGROUND_TIMEOUT)
 
     inkview.WiFiPower(1)
-    startWorker("net on")
+    ensureWorker("net on")
     local attempts = 0
     local retry_at
 
@@ -117,6 +175,7 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
         if self:isConnected() then
             poll_connection = nil
             logger.info("PocketBook Wi-Fi: connected in", time.to_s(elapsed), "seconds")
+            appendLog("connected after", time.to_s(elapsed), "seconds")
             if keepWifiAlive then keepWifiAlive() end
             if complete_callback then complete_callback() end
         elseif elapsed < timeout then
@@ -128,14 +187,17 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
                 attempts = attempts + 1
                 retry_at = elapsed + RETRY_DELAY
                 logger.info("PocketBook Wi-Fi: starting known-network association, attempt", attempts)
-                startWorker("connect_silent")
+                ensureWorker("connect_silent")
             end
             UIManager:scheduleIn(POLL_SECONDS, poll_connection)
         else
+            poll_connection = nil
             logger.info("PocketBook Wi-Fi: no connection after", time.to_s(elapsed), "seconds,",
                 "associated =", self:isWifiOn(), "net on running =", starting_agent,
                 "connect_silent running =", associating, "attempts =", attempts)
-            stopConnection()
+            appendLog("no connection after", time.to_s(elapsed), "seconds, associated =",
+                tostring(self:isWifiOn()))
+            dumpNetworkState()
             if interactive then
                 logger.info("PocketBook Wi-Fi: opening the system network picker")
                 originalTurnOn(self, function()
