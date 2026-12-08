@@ -41,14 +41,20 @@ For BookOrbit-managed Wi-Fi, set **Action when Wi-Fi is off** to **Turn on**
 and **Action when done with Wi-Fi** to **Turn off** in KOReader. Enable
 BookOrbit auto-sync to queue progress on sleep or book close.
 
-Run the connection deadline regression test with `luajit tests/connection-timeout.lua`.
+Run the Wi-Fi regression tests with `luajit tests/connection-timeout.lua` and
+`luajit tests/radio-off.lua`.
 
 ## Notes on the PocketBook network stack
 
 Things that took a while to figure out:
 
-- The Wi-Fi teardown is `NetDisconnect()` → `WiFiPower(0)` →
-  `netagent wifi off`. All steps are synchronous. This keeps the firmware's
+- After `NetDisconnect()`, the InkPad 4 tries `netagent wifi off` directly
+  when its Wi-Fi interface is visible. This avoids a firmware delay observed
+  before `WiFiPower(0)` reaches the same command. Success requires the agent
+  to exit cleanly, the interface to disappear, and InkView to report that it
+  is disconnected.
+- The fallback and other models use `NetDisconnect()` → `WiFiPower(0)` →
+  `netagent wifi off`. All steps are synchronous and keep the firmware's
   network service enabled for later connections.
   The last step matters on some units where `WiFiPower(0)` alone leaves
   the radio up (issue #1); on others (e.g. Era Lite, fw 6.10) `WiFiPower(0)`
