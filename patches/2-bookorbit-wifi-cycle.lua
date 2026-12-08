@@ -1,240 +1,240 @@
---[[
-Cycle Wi-Fi around BookOrbit's automatic syncs on devices without a Wi-Fi
-manager (e.g. PocketBook): bring the network up when a sync needs it, drop
-it again once the sync settles.
-
-Since the plugin's lifecycle-outbox rework (2026-08-06), put-away snapshots
-(suspend/close) are enqueued to a persistent outbox and drained through
-requestLifecycleOutboxDrain(). The drain only connects for interactive
-(manual) syncs; background drains return quietly while offline and wait for
-the next NetworkConnected event. So: when a put-away drain finds the network
-down, bring Wi-Fi up on the sync's account — the plugin's own
-_onNetworkConnected() then drains the outbox — and run
-NetworkMgr:afterWifiAction() once the work settles, keeping the "Action when
-done with Wi-Fi" setting in charge. Wi-Fi that was already on when the sync
-started is left alone.
-
-Pull syncs (opening a book, resuming) still run only when Wi-Fi is already
-on, so opening a book stays silent and connection-free.
-
-Note on devices where the firmware owns the sleep (no KOReader-controlled
-suspend, e.g. Era Lite): the device can freeze mid-connect right after the
-power press. The connect then completes on the next wake-up and the outbox
-drains there — progress reaches the server at wake instead of at sleep, and
-the settle logic still powers the radio down afterwards.
-
-This replaces the plugin's "skip sync when offline" option for put-away
-syncs, which no longer matters with this patch installed.
---]]
+-- Based on Lomig's BookOrbit lifecycle-outbox patch.
+-- A connection belongs to the sync that started it, across Reader and
+-- FileManager instances. Reading and background pulls never wake Wi-Fi.
 
 local Device = require("device")
 if Device:hasWifiManager() or not Device:hasWifiToggle() then return end
 
 local NetworkMgr = require("ui/network/manager")
+local PluginLoader = require("pluginloader")
 local UIManager = require("ui/uimanager")
+local band = require("bit").band
 local logger = require("logger")
 local userpatch = require("userpatch")
 
-local SETTLE_SECONDS = 8
+local cycle
+local finishing_cycle = false
+local installed_turn_off = false
+local finishWhenIdle
 
--- Points at the current plugin instance's cycle reset; see the turnOffWifi
--- hook below.
-local clear_cycle
-
--- The "Connecting to Wi-Fi…" InfoMessage that beforeWifiAction shows for a
--- sync-started connect. Stock code only closes it from the connectivity
--- check, which never runs when the silent connect gives up (no known
--- network around): it would then sit on screen until tapped. Closed from
--- the turnOffWifi hook, which that give-up path goes through.
-local connect_info
-
-local function closeConnectInfo()
-    if connect_info and UIManager:isWidgetShown(connect_info) then
-        UIManager:close(connect_info)
+local function radioIsOn()
+    if NetworkMgr:isWifiOn() then return true end
+    -- InkView's isWifiOn only sees an association, not a powered radio.
+    for _, interface in ipairs({ "eth0", "wlan0" }) do
+        local file = io.open("/sys/class/net/" .. interface .. "/flags", "r")
+        if file then
+            local flags = tonumber(file:read("*l"))
+            file:close()
+            if flags and band(flags, 1) ~= 0 then return true end
+        end
     end
-    connect_info = nil
+    return false
+end
+
+local function completeAction(action, err)
+    local callback = action.run
+    if err then callback = action.on_error end
+    if type(callback) == "function" then
+        local ok, callback_err = pcall(callback, err)
+        if not ok then logger.warn("BookOrbit Wi-Fi: action failed:", callback_err) end
+    end
+end
+
+local function clearCycle()
+    local previous = cycle
+    if not previous then return end
+    cycle = nil
+    UIManager:unschedule(finishWhenIdle)
+    NetworkMgr:clearBeforeActionFlag()
+    if previous.info and UIManager:isWidgetShown(previous.info) then UIManager:close(previous.info) end
+    for _, action in ipairs(previous.waiting) do completeAction(action, "offline") end
+end
+
+finishWhenIdle = function()
+    if not cycle then return end
+
+    if NetworkMgr.pending_connection or NetworkMgr.pending_connectivity_check then
+        UIManager:scheduleIn(1, finishWhenIdle)
+        return
+    end
+    for coordinator in pairs(cycle.coordinators) do
+        if coordinator:isBusy() then return end
+    end
+
+    -- The radio may still be powered after suspend cleared the core's
+    -- before-action flag or after the device lost its association.
+    local powered = radioIsOn()
+    clearCycle()
+    if not powered then return end
+
+    logger.info("BookOrbit Wi-Fi: sync settled, applying the Wi-Fi off setting")
+    finishing_cycle = true
+    NetworkMgr:setBeforeActionFlag()
+    local ok, err = pcall(NetworkMgr.afterWifiAction, NetworkMgr)
+    finishing_cycle = false
+    if not ok then logger.warn("BookOrbit Wi-Fi: could not finish the Wi-Fi action:", err) end
+end
+
+local function scheduleOff()
+    UIManager:unschedule(finishWhenIdle)
+    UIManager:scheduleIn(cycle.suspend and 1 or 2, finishWhenIdle)
+end
+
+local function trackCoordinator(coordinator)
+    cycle.coordinators[coordinator] = true
+    if coordinator._pb_wifi_idle_hook then return end
+    coordinator._pb_wifi_idle_hook = true
+    local original_idle = coordinator.on_idle
+    coordinator.on_idle = function(...)
+        -- Leave time for the outbox to enqueue its next entry on the next tick.
+        if cycle and cycle.coordinators[coordinator] then scheduleOff() end
+        if original_idle then return original_idle(...) end
+    end
+end
+
+local function installTurnOffHook()
+    if installed_turn_off then return end
+    installed_turn_off = true
+    local original = NetworkMgr.turnOffWifi
+    function NetworkMgr:turnOffWifi(...)
+        clearCycle()
+        return original(self, ...)
+    end
+end
+
+local function withWifi(source, action)
+    if cycle and source == "suspend" then cycle.suspend = true end
+    if NetworkMgr:isConnected() then
+        if cycle then scheduleOff() end
+        if action then return action.run() end
+        return
+    end
+    if cycle then
+        if action then table.insert(cycle.waiting, action) end
+        return
+    end
+    if NetworkMgr.pending_connection or NetworkMgr.pending_connectivity_check then
+        if action then completeAction(action, "offline") end
+        return
+    end
+    if G_reader_settings:readSetting("wifi_enable_action") ~= "turn_on" or radioIsOn() then
+        if action then return action.run() end
+        return
+    end
+
+    local started = { suspend = source == "suspend", waiting = {}, coordinators = {} }
+    cycle = started
+    if action then table.insert(started.waiting, action) end
+    logger.info("BookOrbit Wi-Fi: connecting for", source)
+    local info = NetworkMgr:beforeWifiAction(function()
+        if cycle ~= started then return end
+        -- Run manual syncs only after the connection is ready. This way
+        -- the outbox and the book sync cannot start competing connects.
+        local actions = started.waiting
+        started.waiting = {}
+        for _, waiting in ipairs(actions) do completeAction(waiting) end
+        if cycle == started then scheduleOff() end
+    end)
+    if cycle == started then
+        started.info = type(info) == "table" and info or nil
+        scheduleOff()
+    end
+end
+
+local function wrapManualAction(plugin, name, requires_book)
+    local original = plugin[name]
+    if type(original) ~= "function" then return end
+    plugin[name] = function(self, opts)
+        local document = self.ui and self.ui.document
+        if not self:isLoggedIn() or (requires_book and not document) then
+            return original(self, opts)
+        end
+        local on_error = type(opts) == "table" and opts.on_done or nil
+        return withWifi("manual sync", {
+            run = function()
+                local current_document = self.ui and self.ui.document
+                if PluginLoader:getPluginInstance("bookorbit") == self
+                        and (not requires_book or current_document == document) then
+                    return original(self, opts)
+                end
+                if type(on_error) == "function" then on_error("changed") end
+            end,
+            on_error = on_error,
+        })
+    end
+end
+
+local function patchPlugin(plugin)
+    local original_drain = plugin.requestLifecycleOutboxDrain
+    if type(original_drain) ~= "function" then
+        logger.warn("BookOrbit Wi-Fi: lifecycle outbox API is unavailable")
+        return
+    end
+
+    function plugin:requestLifecycleOutboxDrain(source, interactive, ...)
+        local result = original_drain(self, source, interactive, ...)
+        if not interactive and (source == "close" or source == "suspend") and self:isLoggedIn() then
+            withWifi(source)
+        end
+        return result
+    end
+
+    local original_submit = plugin.submitSyncJob
+    function plugin:submitSyncJob(job, ...)
+        if cycle then trackCoordinator(self:getSyncCoordinator()) end
+        return original_submit(self, job, ...)
+    end
+
+    function plugin:shouldSkipAutoSyncOffline(event)
+        if event == "network_disconnecting" and finishing_cycle then return true end
+        return not NetworkMgr:isConnected()
+    end
+
+    -- A pull can be queued while online and run after the radio was turned off.
+    local original_pull = plugin.requestProgressPull
+    function plugin:requestProgressPull(ensure_networking, interactive, source, ...)
+        if source == "reader_ready" or source == "resume" then ensure_networking = false end
+        return original_pull(self, ensure_networking, interactive, source, ...)
+    end
+    for _, name in ipairs({ "getProgress", "updateProgress" }) do
+        local original = plugin[name]
+        if type(original) == "function" then
+            plugin[name] = function(self, ensure_networking, interactive, ...)
+                if not ensure_networking and not interactive and not NetworkMgr:isConnected() then return end
+                return original(self, ensure_networking, interactive, ...)
+            end
+        end
+    end
+
+    wrapManualAction(plugin, "onBookOrbitSyncBook", true)
+    wrapManualAction(plugin, "onBookOrbitPushProgress", true)
+    wrapManualAction(plugin, "onBookOrbitPullProgress", true)
+    wrapManualAction(plugin, "startSweep", false)
+    wrapManualAction(plugin, "startMatchRecheck", false)
+
+    local original_suspend = plugin._onSuspend
+    if type(original_suspend) == "function" then
+        plugin._pb_wifi_original_suspend = original_suspend
+        function plugin:_onSuspend(...)
+            local stats = self.ui and self.ui.statistics
+            if stats and stats.insertDB then pcall(stats.insertDB, stats) end
+            return original_suspend(self, ...)
+        end
+    end
+    plugin._pb_wifi_cycle_patched = true
+    logger.info("BookOrbit Wi-Fi: cycle patch loaded")
 end
 
 userpatch.registerPatchPluginFunc("bookorbit", function(plugin)
-    local cycle_active = false
-    -- cycle_source: which event started the current sync-owned wifi session
-    -- ("suspend" cycles get the fast settle, see settleSeconds()).
-    local cycle_source
+    installTurnOffHook()
+    -- KOReader gives the hook the shared class each time it creates a reader
+    -- or file manager. Install once, including across rapid book switches.
+    if not rawget(plugin, "_pb_wifi_cycle_patched") then patchPlugin(plugin) end
 
-    local function coordinatorBusy()
-        if not plugin.getSyncCoordinator then return false end
-        local ok, coord = pcall(plugin.getSyncCoordinator, plugin)
-        if not ok or not coord then return false end
-        if coord.isBusy then return coord:isBusy() end
-        if coord.status then
-            local ok_s, status = pcall(coord.status, coord)
-            return ok_s and status and (status.pending_count or 0) > 0
-        end
-        return false
+    -- The first instance already bound onSuspend before running this hook.
+    local instance = PluginLoader:getPluginInstance("bookorbit")
+    local original_suspend = rawget(plugin, "_pb_wifi_original_suspend")
+    if instance and original_suspend and instance.onSuspend == original_suspend then
+        instance.onSuspend = plugin._onSuspend
     end
-
-    -- On suspend the firmware can deep-freeze the process a few seconds
-    -- after the last activity, so the drop must beat that window or the
-    -- radio stays on for the whole night; elsewhere a longer settle avoids
-    -- flapping the radio between back-to-back jobs.
-    local function settleSeconds()
-        return cycle_source == "suspend" and 2 or SETTLE_SECONDS
-    end
-
-    local off_task
-    off_task = function()
-        -- Outbox jobs are async and may still be running, and a connection
-        -- attempt may still be in flight.
-        if coordinatorBusy() or NetworkMgr.pending_connection then
-            UIManager:scheduleIn(settleSeconds(), off_task)
-            return
-        end
-        cycle_active = false
-        cycle_source = nil
-        if NetworkMgr:isWifiOn() then
-            logger.info("bookorbit wifi patch: sync settled, running afterWifiAction")
-            NetworkMgr:afterWifiAction()
-        end
-    end
-
-    local function scheduleOff()
-        UIManager:unschedule(off_task)
-        UIManager:scheduleIn(settleSeconds(), off_task)
-    end
-
-    -- cycle_active means "the current wifi session was started by a sync".
-    -- A failed connection attempt would leave it set with no completion to
-    -- consume it, and the next sync completing during a wifi session the
-    -- user started would then wrongly power the radio down. Every radio-off
-    -- path funnels through turnOffWifi, so reset the flag there: after that,
-    -- a set flag can only refer to the session it was set for. Hooked once,
-    -- after all userpatches have loaded (this runs at plugin instantiation),
-    -- so we wrap the fixed turnOffWifi rather than the stock one.
-    clear_cycle = function()
-        cycle_active = false
-        cycle_source = nil
-        UIManager:unschedule(off_task)
-    end
-    if not NetworkMgr._bookorbit_cycle_hooked then
-        NetworkMgr._bookorbit_cycle_hooked = true
-        local orig_turnOffWifi = NetworkMgr.turnOffWifi
-        NetworkMgr.turnOffWifi = function(self, ...)
-            closeConnectInfo()
-            if clear_cycle then clear_cycle() end
-            return orig_turnOffWifi(self, ...)
-        end
-    end
-
-    -- The outbox drain: put-away sources are worth a connection — that's
-    -- when saving progress matters, and turning the radio off again is
-    -- deterministic (handled above). Everything else keeps the plugin's
-    -- stock behavior (interactive drains connect via willRerunWhenConnected;
-    -- background drains stay passive while offline).
-    local CONNECTING_SOURCES = {
-        suspend = true, -- cover closed / standby
-        close = true,   -- book closed (exit to library)
-    }
-    local orig_drain = plugin.requestLifecycleOutboxDrain
-    if type(orig_drain) == "function" then
-        plugin.requestLifecycleOutboxDrain = function(self, source, interactive, ...)
-            if CONNECTING_SOURCES[source] and not interactive
-                    and not NetworkMgr:isConnected() then
-                logger.info("bookorbit wifi patch: bringing wifi up for", source, "drain")
-                cycle_active = true
-                cycle_source = source
-                scheduleOff()
-                -- When the connection lands, the plugin's _onNetworkConnected
-                -- drains the outbox; the drain below just records the entry.
-                local info = NetworkMgr:beforeWifiAction()
-                connect_info = type(info) == "table" and info or nil
-            elseif cycle_active then
-                scheduleOff()
-            end
-            return orig_drain(self, source, interactive, ...)
-        end
-    else
-        logger.warn("bookorbit wifi patch: requestLifecycleOutboxDrain missing, patch inactive")
-    end
-
-    -- The device can enter standby right after a suspend sync, so a delayed
-    -- turn-off may never run and the radio would stay on for the whole
-    -- night. Drop Wi-Fi right away when the last outbox entry of a
-    -- suspend-started cycle finishes; while entries remain, let the chained
-    -- drains keep going.
-    local orig_submit = plugin.submitSyncJob
-    if type(orig_submit) == "function" then
-        plugin.submitSyncJob = function(self, job, ...)
-            if type(job) == "table" and job.family == "lifecycle_outbox"
-                    and cycle_active and cycle_source == "suspend" then
-                local prev_on_finish = job.on_finish
-                job.on_finish = function(...)
-                    if prev_on_finish then pcall(prev_on_finish, ...) end
-                    -- Re-check quickly: off_task drops the radio as soon as
-                    -- the coordinator is idle, and keeps waiting while more
-                    -- outbox entries are still draining.
-                    UIManager:unschedule(off_task)
-                    UIManager:scheduleIn(1, off_task)
-                end
-            end
-            return orig_submit(self, job, ...)
-        end
-    end
-
-    -- The full library sweep ("sync all books") also brings Wi-Fi up through
-    -- its interactive path, with no turn-off of its own. Its completion isn't
-    -- reachable from here, so lean on off_task's polling: schedule the drop
-    -- now, it keeps rescheduling itself until the sweep is done.
-    local orig_sweep = plugin.requestSweep
-    if type(orig_sweep) == "function" then
-        plugin.requestSweep = function(self, ...)
-            logger.info("bookorbit wifi patch: sweep requested; wifiOn =",
-                NetworkMgr:isWifiOn(), "connected =", NetworkMgr:isConnected(),
-                "online =", NetworkMgr:isOnline())
-            if not NetworkMgr:isConnected() then
-                cycle_active = true
-            end
-            if cycle_active then
-                scheduleOff()
-            end
-            return orig_sweep(self, ...)
-        end
-    end
-
-    -- Decide which auto syncs may proceed while offline: put-away events are
-    -- never skipped (their drain brings Wi-Fi up, above); pull events keep
-    -- requiring an existing connection so opening/resuming a book never
-    -- triggers a connection.
-    local CONNECTING_EVENTS = {
-        suspend = true,               -- cover closed / standby
-        close = true,                 -- book closed (exit to library)
-        network_disconnecting = true, -- push just before Wi-Fi goes down
-    }
-    if type(plugin.shouldSkipAutoSyncOffline) == "function" then
-        plugin.shouldSkipAutoSyncOffline = function(_self, event)
-            if CONNECTING_EVENTS[event] then return false end
-            return not NetworkMgr:isOnline()
-        end
-    end
-
-    -- BookOrbit reads page stats from statistics.sqlite3, but on suspend it
-    -- can capture before the statistics plugin has flushed the current
-    -- session to disk, so the snapshot comes out empty (pageStats=0). Flush
-    -- statistics first. On close ReaderUI flushes everything beforehand, so
-    -- only the suspend path needs this.
-    local orig_suspend = plugin._onSuspend
-    if type(orig_suspend) == "function" then
-        local function suspendWithFlush(self, ...)
-            local stats = self.ui and self.ui.statistics
-            if stats and stats.insertDB then
-                pcall(stats.insertDB, stats)
-            end
-            return orig_suspend(self, ...)
-        end
-        plugin._onSuspend = suspendWithFlush
-        if plugin.onSuspend == orig_suspend then
-            plugin.onSuspend = suspendWithFlush
-        end
-    end
-
-    logger.dbg("bookorbit wifi patch applied")
 end)
