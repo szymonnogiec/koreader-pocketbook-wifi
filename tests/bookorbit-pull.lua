@@ -1,0 +1,121 @@
+-- Run from the repository root with LuaJIT.
+-- Checks when the BookOrbit cycle connects to pull the remote position.
+local open = io.open
+io.open = function(path, ...)
+    if path:find("^/sys/class/net/") then return nil end
+    return open(path, ...)
+end
+
+local tasks = {}
+local function runTasks()
+    local due = tasks
+    tasks = {}
+    for _, fn in ipairs(due) do fn() end
+end
+
+local ui = {}
+function ui:scheduleIn(_, fn, ...)
+    local args = { ... }
+    table.insert(tasks, function() fn(unpack(args)) end)
+end
+function ui:unschedule() end
+function ui:show() end
+function ui:close() end
+function ui:isWidgetShown() return false end
+function ui:forceRePaint() end
+function ui:preventStandby() end
+function ui:allowStandby() end
+
+local net = { connected = false, connects = 0, offs = 0 }
+function net:isConnected() return self.connected end
+function net:isWifiOn() return self.connected end
+function net:beforeWifiAction(callback)
+    self.connects = self.connects + 1
+    self.on_connected = callback
+end
+function net:enableWifi(callback) self:beforeWifiAction(callback) end
+function net:setBeforeActionFlag() end
+function net:clearBeforeActionFlag() end
+function net:afterWifiAction()
+    self.offs = self.offs + 1
+    self.connected = false
+end
+function net:turnOffWifi() end
+function net:connect()
+    self.connected = true
+    self.on_connected()
+end
+
+local hook
+G_reader_settings = { readSetting = function() return "turn_on" end }
+package.loaded.device = {
+    hasWifiManager = function() return false end,
+    hasWifiToggle = function() return true end,
+}
+package.loaded["ui/widget/infomessage"] = { new = function(_, t) return t end }
+package.loaded["ui/network/manager"] = net
+package.loaded["ui/uimanager"] = ui
+package.loaded.logger = { info = function() end, warn = function() end }
+package.loaded.gettext = function(text) return text end
+package.loaded.userpatch = { registerPatchPluginFunc = function(_, fn) hook = fn end }
+
+local coordinator = { busy = false }
+function coordinator:isBusy() return self.busy end
+
+local pulls = {}
+local plugin = {}
+function plugin:isLoggedIn() return true end
+function plugin:requestLifecycleOutboxDrain() end
+function plugin:submitSyncJob(job) job.run() end
+function plugin:getSyncCoordinator() return coordinator end
+function plugin:requestProgressPull(_, _, source)
+    table.insert(pulls, source)
+    self:submitSyncJob{ run = function() end }
+end
+function plugin:getProgress() end
+function plugin:updateProgress() end
+package.loaded.pluginloader = { getPluginInstance = function() return nil end }
+
+dofile("patches/2-bookorbit-wifi-cycle.lua")
+hook(plugin)
+plugin.ui = { document = {} }
+
+-- Opening the cover while offline connects, pulls and turns Wi-Fi off again.
+assert(plugin:shouldSkipAutoSyncOffline("resume") == true)
+assert(net.connects == 1, "connect to pull on wake")
+net:connect()
+plugin:requestProgressPull(false, false, "network_connected")
+assert(pulls[1] == "network_connected")
+coordinator.on_idle()
+runTasks()
+assert(net.offs == 1, "turn Wi-Fi off after the pull")
+
+-- Closing the cover only pushes.
+plugin:requestLifecycleOutboxDrain("suspend", false)
+assert(net.connects == 2)
+net:connect()
+plugin:requestProgressPull(false, false, "network_connected")
+assert(#pulls == 1, "no pull for a put-away sync")
+runTasks()
+assert(net.offs == 2)
+
+-- Opening the cover while the put-away sync is connecting reuses it and pulls.
+plugin:requestLifecycleOutboxDrain("suspend", false)
+assert(plugin:shouldSkipAutoSyncOffline("resume") == true)
+assert(net.connects == 3, "reuse the pending connection")
+net:connect()
+assert(plugin:shouldSkipAutoSyncOffline("resume") == false)
+plugin:requestProgressPull(false, false, "network_connected")
+assert(pulls[2] == "network_connected")
+runTasks()
+assert(net.offs == 3)
+
+-- Opening a book pulls too; the file browser does not.
+assert(plugin:shouldSkipAutoSyncOffline("reader_ready") == true and net.connects == 4)
+net:connect()
+runTasks()
+plugin.ui = { document = nil }
+assert(plugin:shouldSkipAutoSyncOffline("resume") == true and net.connects == 4)
+
+io.open = open
+print("BookOrbit pull checks passed")

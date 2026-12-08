@@ -13,14 +13,17 @@ plus a couple of things around it:
   resident `net on` process cannot block the connection. Automatic attempts
   share a 10-second budget, including at most one retry if association exits
   without connecting. An explicit Wi-Fi toggle or BookOrbit sync may open
-  the system picker after 15 seconds.
+  the system picker after 15 seconds. `wifi-connect.log` keeps the netagent
+  output of recent attempts, plus a process and agent status dump after a
+  failed one.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
 - `2-pocketbook-net-diag.lua` — throwaway probe that dumps the state of the
   network stack to `wifi-diag.txt`. Not needed by the fixes; kept around
   because it's how the netagent commands below were found.
-- `2-bookorbit-wifi-cycle.lua` — manages Wi-Fi for manual BookOrbit syncs and
-  the outbox when a book closes or the reader goes to sleep. It holds KOReader
+- `2-bookorbit-wifi-cycle.lua` — manages Wi-Fi for manual BookOrbit syncs, the
+  outbox when a book closes or the reader goes to sleep, and the position pull
+  when a book or the cover opens. Page turns never turn Wi-Fi on. It holds KOReader
   out of standby while the suspend sync runs and applies the configured Wi-Fi
   action after the queue settles. If a gesture opens a position prompt, its
   eventual upload can reconnect when the reader confirms. Pending snapshots
@@ -34,28 +37,25 @@ Copy the `.lua` files to `applications/koreader/patches/` on the device
 (create the folder if needed) and restart KOReader. Enable/disable them under
 Tools → Patch management. Log output ends up in
 `applications/koreader/crash.log`.
-The most recent connection attempt's netagent output is in
+The netagent output of recent connection attempts is in
 `applications/koreader/wifi-connect.log`.
 
 For BookOrbit-managed Wi-Fi, set **Action when Wi-Fi is off** to **Turn on**
 and **Action when done with Wi-Fi** to **Turn off** in KOReader. Enable
 BookOrbit auto-sync to queue progress on sleep or book close.
 
-Run the Wi-Fi regression tests with `luajit tests/connection-timeout.lua` and
-`luajit tests/radio-off.lua`.
+Run the regression tests with `luajit tests/connection-timeout.lua` and
+`luajit tests/bookorbit-pull.lua`.
 
 ## Notes on the PocketBook network stack
 
 Things that took a while to figure out:
 
-- After `NetDisconnect()`, the InkPad 4 tries `netagent wifi off` directly
-  when its Wi-Fi interface is visible. This avoids a firmware delay observed
-  before `WiFiPower(0)` reaches the same command. Success requires the agent
-  to exit cleanly, the interface to disappear, and InkView to report that it
-  is disconnected.
-- The fallback and other models use `NetDisconnect()` → `WiFiPower(0)` →
-  `netagent wifi off`. All steps are synchronous and keep the firmware's
-  network service enabled for later connections.
+- The Wi-Fi teardown is `NetDisconnect()` → `WiFiPower(0)` →
+  `netagent wifi off`. All steps are synchronous. `WiFiPower(0)` sometimes
+  takes up to 20 seconds on the InkPad 4, but it cannot be skipped there:
+  with `netagent wifi off` alone, wpa_supplicant survived the power cycle and
+  no network connected afterwards, not even from the firmware's own picker.
   The last step matters on some units where `WiFiPower(0)` alone leaves
   the radio up (issue #1); on others (e.g. Era Lite, fw 6.10) `WiFiPower(0)`
   triggers it by itself, so there it's a no-op.
@@ -76,6 +76,9 @@ Things that took a while to figure out:
   can stay around as the resident agent, so the read blocks forever and
   freezes the UI. Spawn them in the background and poll `QueryNetwork()`
   instead. `net off` and `status` print and exit, those are fine.
+- Don't SIGKILL a running `connect_silent` when an attempt times out. The
+  patch leaves it to the teardown and kills only one that is still running a
+  minute later.
 - `isWifiOn()` on PocketBook means "connected", not "radio powered" — the
   radio can be on with `isWifiOn()` false, which is exactly the bug scenario.
   The footer icon therefore also checks IFF_UP on the interface. The Wi-Fi

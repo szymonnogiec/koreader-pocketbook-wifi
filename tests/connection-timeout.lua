@@ -18,6 +18,8 @@ local function startAttempt(interactive, resident)
         completed = 0,
         commands = {},
         running = {},
+        killed = {},
+        reaper = nil,
     }
     state.now = state.started_at
     -- Input can be dispatched long after the previous UI frame began.
@@ -25,7 +27,10 @@ local function startAttempt(interactive, resident)
 
     local ui = {}
     function ui:getElapsedTimeSinceBoot() return state.ui_tick end
-    function ui:scheduleIn(_, fn) state.poll = fn end
+    -- The connection poll runs every half second, the worker reaper less often.
+    function ui:scheduleIn(seconds, fn)
+        if seconds == 0.5 then state.poll = fn else state.reaper = fn end
+    end
     function ui:unschedule(fn)
         if state.poll == fn then state.poll = nil end
     end
@@ -68,8 +73,12 @@ local function startAttempt(interactive, resident)
             return pid
         end,
         isSubProcessDone = function(pid) return not state.running[pid] end,
-        terminateSubProcess = function(pid) state.running[pid] = nil end,
+        terminateSubProcess = function(pid)
+            state.running[pid] = nil
+            state.killed[pid] = true
+        end,
     }
+    package.loaded["libs/libkoreader-lfs"] = { attributes = function() end }
     package.loaded["ffi/inkview"] = { WiFiPower = function() end }
     package.loaded.logger = { info = function() end, warn = function() end }
     package.loaded.userpatch = { getUpValue = function() end }
@@ -77,6 +86,7 @@ local function startAttempt(interactive, resident)
     dofile("patches/2-pocketbook-wifi-silent-connect.lua")
     network:turnOnWifi(function() state.completed = state.completed + 1 end, interactive)
 
+    state.network = network
     function state:pollAt(elapsed_us)
         self.now = self.started_at + elapsed_us
         self.ui_tick = self.now
@@ -103,7 +113,22 @@ assert(resident.running[1] and resident.commands[2] == "connect_silent",
 resident:pollAt(6000000)
 assert(#resident.commands == 2, "do not start a second association while one is running")
 resident:pollAt(10000000)
-assert(next(resident.running) == nil and resident.disconnected == 1, "abort must stop both workers")
+assert(resident.disconnected == 1 and resident.running[1] and resident.running[2]
+    and next(resident.killed) == nil, "a timeout must not kill netagent")
+assert(resident.commands[3] and resident.commands[3]:find("status", 1, true), "dump the network state")
+
+-- A later attempt reuses running workers and replaces only a stuck association.
+resident.now = resident.started_at + 30000000
+resident.network:turnOnWifi(nil, false)
+resident.started_at = resident.now
+resident:pollAt(1000000)
+assert(#resident.commands == 3 and next(resident.killed) == nil, "reuse workers that are still running")
+resident.now = resident.started_at + 40000000
+resident.network:turnOnWifi(nil, false)
+resident.started_at = resident.now
+resident:pollAt(1000000)
+assert(resident.killed[2] and not resident.killed[1], "kill a stuck association, never the agent")
+assert(resident.commands[4] == "connect_silent")
 
 local timed_out = startAttempt(false)
 timed_out:pollAt(500000)
@@ -115,7 +140,7 @@ assert(timed_out.commands[3] == "connect_silent")
 timed_out:pollAt(9999999)
 assert(timed_out.disconnected == 0 and #timed_out.commands == 3)
 timed_out:pollAt(10000000)
-assert(timed_out.disconnected == 1 and timed_out.picker_opened == 0)
+assert(timed_out.disconnected == 1 and timed_out.picker_opened == 0 and next(timed_out.killed) == nil)
 
 local awaiting_route = startAttempt(false)
 awaiting_route:pollAt(500000)
