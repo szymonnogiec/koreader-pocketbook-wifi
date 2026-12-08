@@ -173,6 +173,12 @@ local function withWifi(source, action)
     if cycle == started then scheduleOff() end
 end
 
+local function showNetworkError(reason)
+    if reason == "offline" then
+        UIManager:show(InfoMessage:new{ text = _("Error connecting to the network"), timeout = 3 })
+    end
+end
+
 local function wrapManualAction(plugin, name, requires_book)
     local original = plugin[name]
     local metatable = getmetatable(original)
@@ -189,8 +195,8 @@ local function wrapManualAction(plugin, name, requires_book)
         local function onError(reason)
             if type(on_done) == "function" then
                 on_done(reason)
-            elseif reason == "offline" then
-                UIManager:show(InfoMessage:new{ text = _("Error connecting to the network"), timeout = 3 })
+            else
+                showNetworkError(reason)
             end
         end
         return withWifi("manual sync", {
@@ -203,6 +209,37 @@ local function wrapManualAction(plugin, name, requires_book)
                 onError("changed")
             end,
             on_error = onError,
+        })
+    end
+end
+
+local function wrapConfirmedProgress(plugin)
+    local original = plugin.pushProgressAfterBookSync
+    if type(original) ~= "function" then return end
+
+    function plugin:pushProgressAfterBookSync(digest)
+        local function isCurrentBook()
+            return PluginLoader:getPluginInstance("bookorbit") == self and self:isLoggedIn()
+                and self.ui and self.ui.document and self:getDocumentDigest() == digest
+        end
+        if not isCurrentBook() then return end
+
+        -- The progress prompt can outlive the snapshot job's Wi-Fi session.
+        -- Reconnect on confirmation and track the actual upload in the queue.
+        return withWifi("manual progress", {
+            run = function()
+                if not isCurrentBook() then return end
+                return self:submitSyncJob{
+                    family = "book_progress_push",
+                    label = _("Progress push"),
+                    source = "manual",
+                    priority = require("bookorbit_sync_coordinator").PRIORITY.manual,
+                    run = function()
+                        if isCurrentBook() then original(self, digest) end
+                    end,
+                }
+            end,
+            on_error = showNetworkError,
         })
     end
 end
@@ -254,6 +291,7 @@ local function patchPlugin(plugin)
     wrapManualAction(plugin, "onBookOrbitPullProgress", true)
     wrapManualAction(plugin, "startSweep", false)
     wrapManualAction(plugin, "startMatchRecheck", false)
+    wrapConfirmedProgress(plugin)
 
     local original_suspend = plugin._onSuspend
     if type(original_suspend) == "function" then

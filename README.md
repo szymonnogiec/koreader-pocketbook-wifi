@@ -9,8 +9,11 @@ plus a couple of things around it:
   Stock KOReader only calls `NetDisconnect()`, which drops the connection but
   leaves the radio on, draining the battery overnight.
 - `2-pocketbook-wifi-silent-connect.lua` — connect to a known network in a
-  background worker. Automatic attempts time out after 10 seconds. An explicit
-  Wi-Fi toggle or BookOrbit sync may open the system picker after 15 seconds.
+  background worker. Starting the agent and associating are separate so a
+  resident `net on` process cannot block the connection. Automatic attempts
+  share a 10-second budget, including at most one retry if association exits
+  without connecting. An explicit Wi-Fi toggle or BookOrbit sync may open
+  the system picker after 15 seconds.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
 - `2-pocketbook-net-diag.lua` — throwaway probe that dumps the state of the
@@ -19,8 +22,10 @@ plus a couple of things around it:
 - `2-bookorbit-wifi-cycle.lua` — manages Wi-Fi for manual BookOrbit syncs and
   the outbox when a book closes or the reader goes to sleep. It holds KOReader
   out of standby while the suspend sync runs and applies the configured Wi-Fi
-  action after the queue settles. Pending snapshots remain in BookOrbit's
-  outbox if the firmware suspends or shuts down before the transfer finishes.
+  action after the queue settles. If a gesture opens a position prompt, its
+  eventual upload can reconnect when the reader confirms. Pending snapshots
+  remain in BookOrbit's outbox if the firmware suspends or shuts down before
+  the transfer finishes.
   Requires the lifecycle-outbox API (BookOrbit plugin builds from 2026-08-06 on).
 
 ## Install
@@ -29,6 +34,8 @@ Copy the `.lua` files to `applications/koreader/patches/` on the device
 (create the folder if needed) and restart KOReader. Enable/disable them under
 Tools → Patch management. Log output ends up in
 `applications/koreader/crash.log`.
+The most recent connection attempt's netagent output is in
+`applications/koreader/wifi-connect.log`.
 
 For BookOrbit-managed Wi-Fi, set **Action when Wi-Fi is off** to **Turn on**
 and **Action when done with Wi-Fi** to **Turn off** in KOReader. Enable
@@ -40,8 +47,9 @@ Run the connection deadline regression test with `luajit tests/connection-timeou
 
 Things that took a while to figure out:
 
-- The full Wi-Fi teardown is `NetDisconnect()` → `netagent net off` →
-  `WiFiPower(0)` → `netagent wifi off`. All synchronous, no sleeps needed.
+- The Wi-Fi teardown is `NetDisconnect()` → `WiFiPower(0)` →
+  `netagent wifi off`. All steps are synchronous. This keeps the firmware's
+  network service enabled for later connections.
   The last step matters on some units where `WiFiPower(0)` alone leaves
   the radio up (issue #1); on others (e.g. Era Lite, fw 6.10) `WiFiPower(0)`
   triggers it by itself, so there it's a no-op.
