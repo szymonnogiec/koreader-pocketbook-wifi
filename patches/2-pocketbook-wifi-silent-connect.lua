@@ -8,6 +8,7 @@ if not Device:isPocketBook() or not Device:hasWifiToggle() then return end
 local DataStorage = require("datastorage")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
+local time = require("ui/time")
 local ffiutil = require("ffi/util")
 local logger = require("logger")
 local userpatch = require("userpatch")
@@ -68,7 +69,7 @@ end
 function NetworkMgr:turnOnWifi(complete_callback, interactive)
     stopConnectionWorker()
     local started_at = UIManager:getElapsedTimeSinceBoot()
-    local timeout = interactive and INTERACTIVE_TIMEOUT or BACKGROUND_TIMEOUT
+    local timeout = time.s(interactive and INTERACTIVE_TIMEOUT or BACKGROUND_TIMEOUT)
 
     inkview.WiFiPower(1)
     local command = "(" .. NETAGENT .. " net on; " .. NETAGENT
@@ -93,7 +94,7 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
         -- cannot turn this into a second, 45-second connectivity wait.
         if self:isConnected() then
             poll_connection = nil
-            logger.info("PocketBook Wi-Fi: connected in", elapsed, "seconds")
+            logger.info("PocketBook Wi-Fi: connected in", time.to_s(elapsed), "seconds")
             if keepWifiAlive then keepWifiAlive() end
             if complete_callback then complete_callback() end
         elseif elapsed < timeout then
@@ -102,9 +103,17 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
             stopConnectionWorker()
             if interactive then
                 logger.info("PocketBook Wi-Fi: opening the system network picker")
-                originalTurnOn(self, complete_callback, interactive)
+                originalTurnOn(self, function()
+                    -- The PocketBook backend also calls back when the picker
+                    -- was cancelled. In that case skip the connectivity wait.
+                    if not self:isWifiOn() then
+                        abortConnection(self)
+                    elseif complete_callback then
+                        complete_callback()
+                    end
+                end, interactive)
             else
-                logger.info("PocketBook Wi-Fi: no connection after", elapsed, "seconds, powering down")
+                logger.info("PocketBook Wi-Fi: no connection after", time.to_s(elapsed), "seconds, powering down")
                 abortConnection(self)
             end
         end

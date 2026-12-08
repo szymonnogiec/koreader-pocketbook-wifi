@@ -8,24 +8,20 @@ plus a couple of things around it:
 - `2-pocketbook-wifi-off.lua` — "Wi-Fi off" actually powers the radio down.
   Stock KOReader only calls `NetDisconnect()`, which drops the connection but
   leaves the radio on, draining the battery overnight.
-- `2-pocketbook-wifi-silent-connect.lua` — connect to a known network without
-  the system network dialog. Falls back to the dialog when it can't.
+- `2-pocketbook-wifi-silent-connect.lua` — connect to a known network in a
+  background worker. Automatic attempts time out after 10 seconds. An explicit
+  Wi-Fi toggle or BookOrbit sync may open the system picker after 15 seconds.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
 - `2-pocketbook-net-diag.lua` — throwaway probe that dumps the state of the
   network stack to `wifi-diag.txt`. Not needed by the fixes; kept around
   because it's how the netagent commands below were found.
-- `2-bookorbit-wifi-cycle.lua` — only relevant with the BookOrbit plugin: its
-  put-away syncs (sleep, closing a book) never bring Wi-Fi up on their own on
-  devices without a Wi-Fi manager, and the suspend snapshot was captured
-  before the statistics plugin flushed the session to disk (so it pushed
-  empty stats). With this, closing the cover flushes stats, connects, syncs,
-  and powers the radio down before the device sleeps. Ported 2026-08-20 to
-  the plugin's lifecycle-outbox API (plugin builds from 2026-08-06 on); the
-  pre-outbox plugin needs the previous revision of this file. Suspend cycles
-  use a fast 2 s radio-off check: on devices where the firmware owns the
-  sleep (Era Lite), the process can be frozen a few seconds after the sync
-  settles, and a slower check would leave the radio on all night.
+- `2-bookorbit-wifi-cycle.lua` — manages Wi-Fi for manual BookOrbit syncs and
+  the outbox when a book closes or the reader goes to sleep. It holds KOReader
+  out of standby while the suspend sync runs and applies the configured Wi-Fi
+  action after the queue settles. Pending snapshots remain in BookOrbit's
+  outbox if the firmware suspends or shuts down before the transfer finishes.
+  Requires the lifecycle-outbox API (BookOrbit plugin builds from 2026-08-06 on).
 
 ## Install
 
@@ -33,6 +29,12 @@ Copy the `.lua` files to `applications/koreader/patches/` on the device
 (create the folder if needed) and restart KOReader. Enable/disable them under
 Tools → Patch management. Log output ends up in
 `applications/koreader/crash.log`.
+
+For BookOrbit-managed Wi-Fi, set **Action when Wi-Fi is off** to **Turn on**
+and **Action when done with Wi-Fi** to **Turn off** in KOReader. Enable
+BookOrbit auto-sync to queue progress on sleep or book close.
+
+Run the connection deadline regression test with `luajit tests/connection-timeout.lua`.
 
 ## Notes on the PocketBook network stack
 
