@@ -32,8 +32,11 @@ local now = time.boottime_or_monotonic
 local BACKGROUND_TIMEOUT = 10
 local INTERACTIVE_TIMEOUT = 15
 -- udhcpc runs with -t 4 -T 3, so a slow lease alone can take over 12 seconds.
--- On the InkPad 4 it often did right after the cover closed.
-local ASSOCIATION_TIMEOUT = time.s(30)
+-- When no lease comes, connect_silent gives up after about 28 seconds with
+-- NET_EDHCP (-36 in inkview.h). The next DHCP attempt usually got one, so a
+-- background attempt retries once if that can still start by LAST_RETRY.
+local ASSOCIATION_TIMEOUT = time.s(60)
+local LAST_RETRY = time.s(40)
 local STARTUP_GRACE = time.s(1)
 local RETRY_DELAY = time.s(4)
 local POLL_SECONDS = 0.5
@@ -180,9 +183,9 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
             if keepWifiAlive then keepWifiAlive() end
             if complete_callback then complete_callback() end
         -- Nobody waits on a background connection. Past its budget, keep
-        -- waiting while an association runs.
-        elseif elapsed < timeout
-                or (not interactive and associating and elapsed < ASSOCIATION_TIMEOUT) then
+        -- waiting while an association runs or its retry can still start.
+        elseif elapsed < timeout or (not interactive and elapsed < ASSOCIATION_TIMEOUT
+                and (associating or (attempts == 1 and elapsed < LAST_RETRY))) then
             if elapsed >= timeout and not dumped then
                 dumped = true
                 dumpNetworkState()
@@ -191,6 +194,7 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
             -- and run association independently of its eventual exit.
             local ready = attempts == 0 and (not starting_agent or elapsed >= STARTUP_GRACE)
             local retry = attempts == 1 and not associating and elapsed >= retry_at
+                and elapsed < LAST_RETRY
             if (ready or retry) and not self:isWifiOn() then
                 attempts = attempts + 1
                 retry_at = elapsed + RETRY_DELAY

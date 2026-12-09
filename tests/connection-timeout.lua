@@ -117,12 +117,14 @@ assert(resident.disconnected == 0, "keep waiting while association runs")
 assert(resident.commands[3] and resident.commands[3]:find("wscanx", 1, true),
     "dump the network state while the radio is on")
 resident:pollAt(30000000)
+assert(resident.disconnected == 0)
+resident:pollAt(60000000)
 assert(resident.disconnected == 1 and resident.running[1] and resident.running[2]
     and next(resident.killed) == nil, "a timeout must not kill netagent")
 assert(#resident.commands == 3, "dump once")
 
 -- The next attempt keeps the agent and replaces the leftover association.
-resident.now = resident.started_at + 40000000
+resident.now = resident.started_at + 70000000
 resident.network:turnOnWifi(nil, false)
 resident.started_at = resident.now
 assert(resident.killed[2] and not resident.killed[1], "replace the association, never the agent")
@@ -138,13 +140,25 @@ slow.connected = true
 slow:pollAt(20500000)
 assert(slow.completed == 1 and slow.disconnected == 0)
 
--- A failed association past the normal budget ends the attempt.
+-- A failed lease ends the association after about 28 seconds; one retry.
 local failed = startAttempt(false, { ["net on"] = true, connect_silent = true })
 failed:pollAt(1000000)
 failed:pollAt(10000000)
 failed.running[2] = nil
-failed:pollAt(14000000)
-assert(failed.disconnected == 1 and #failed.commands == 3, "no retry after the budget")
+failed:pollAt(28000000)
+assert(failed.disconnected == 0 and failed.commands[4] == "connect_silent", "retry after a failed lease")
+failed:pollAt(40000000)
+failed.connected = true
+failed:pollAt(40500000)
+assert(failed.completed == 1 and failed.disconnected == 0)
+
+-- No retry that could not finish before the cap.
+local late = startAttempt(false, { ["net on"] = true, connect_silent = true })
+late:pollAt(1000000)
+late:pollAt(10000000)
+late.running[2] = nil
+late:pollAt(45000000)
+assert(late.disconnected == 1 and #late.commands == 3, "no retry after LAST_RETRY")
 
 local timed_out = startAttempt(false)
 timed_out:pollAt(500000)
