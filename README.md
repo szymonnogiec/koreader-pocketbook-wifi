@@ -15,8 +15,9 @@ plus a couple of things around it:
   slow DHCP lease). An association that exits without connecting is retried
   once, if the retry can start within 40 seconds. An explicit Wi-Fi toggle or BookOrbit
   sync may open the system picker after 15 seconds. `wifi-connect.log` keeps
-  the netagent output of recent attempts, plus processes, agent status and a
-  scan of the networks in range for a slow or failed one.
+  the netagent output of recent attempts. For a slow or failed attempt it
+  also records processes, agent and `wpa_cli` status, the address, routes,
+  ARP table, a ping of the gateway and a scan of the networks in range.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
 - `2-pocketbook-net-diag.lua` — throwaway probe that dumps the state of the
@@ -26,7 +27,9 @@ plus a couple of things around it:
   outbox when a book closes or the reader goes to sleep, and the position pull
   when a book or the cover opens. Page turns never turn Wi-Fi on. It holds KOReader
   out of standby while the suspend sync runs and applies the configured Wi-Fi
-  action after the queue settles. If a gesture opens a position prompt, its
+  action after the queue settles. Except after a sleep sync, it keeps the
+  connection 10 more seconds first, so closing the cover or opening a book
+  right after a sync reuses it instead of cycling the radio. If a gesture opens a position prompt, its
   eventual upload can reconnect when the reader confirms. Pending snapshots
   remain in BookOrbit's outbox if the firmware suspends or shuts down before
   the transfer finishes.

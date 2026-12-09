@@ -15,6 +15,12 @@ local logger = require("logger")
 local userpatch = require("userpatch")
 local _ = require("gettext")
 
+-- Keep the connection this long after a sync settles. Closing the cover or
+-- opening a book seconds after a sync used to power the radio down and up
+-- again. Those quick reconnects often associated with the weaker AP and got
+-- no working connection. A sleep sync still turns Wi-Fi off right away.
+local LINGER_SECONDS = 10
+
 local cycle
 local finishing_cycle = false
 local installed_turn_off = false
@@ -81,6 +87,11 @@ finishWhenIdle = function()
     for coordinator in pairs(cycle.coordinators) do
         if coordinator:isBusy() then return end
     end
+    if not cycle.suspend and not cycle.lingered then
+        cycle.lingered = true
+        UIManager:scheduleIn(LINGER_SECONDS, finishWhenIdle)
+        return
+    end
 
     -- The radio may still be powered after suspend cleared the core's
     -- before-action flag or after the device lost its association.
@@ -97,6 +108,7 @@ finishWhenIdle = function()
 end
 
 local function scheduleOff()
+    cycle.lingered = nil
     UIManager:unschedule(finishWhenIdle)
     UIManager:scheduleIn(cycle.suspend and 1 or 2, finishWhenIdle)
 end
