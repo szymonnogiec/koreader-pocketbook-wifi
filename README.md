@@ -12,11 +12,11 @@ plus a couple of things around it:
   background worker. Starting the agent and associating are separate so a
   resident `net on` process cannot block the connection. Automatic attempts
   get 10 seconds, extended to 30 while an association is still running (a
-  slow DHCP lease), with at most one retry if association exits without
-  connecting. An explicit Wi-Fi toggle or BookOrbit sync may open
-  the system picker after 15 seconds. `wifi-connect.log` keeps the netagent
-  output of recent attempts, plus a process and agent status dump after a
-  failed one.
+  slow DHCP lease). Within the first 10 seconds an association that exits
+  without connecting is retried once. An explicit Wi-Fi toggle or BookOrbit
+  sync may open the system picker after 15 seconds. `wifi-connect.log` keeps
+  the netagent output of recent attempts, plus processes, agent status and a
+  scan of the networks in range for a slow or failed one.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
 - `2-pocketbook-net-diag.lua` — throwaway probe that dumps the state of the
@@ -77,9 +77,10 @@ Things that took a while to figure out:
   can stay around as the resident agent, so the read blocks forever and
   freezes the UI. Spawn them in the background and poll `QueryNetwork()`
   instead. `net off` and `status` print and exit, those are fine.
-- Don't SIGKILL a running `connect_silent` when an attempt times out. The
-  patch leaves it to the teardown and kills only one that is still running a
-  minute later.
+- A failed `connect_silent` runs for about 28 seconds and exits with status
+  11 (`last_connection_error=-36` in `netagent status`). One left over from an
+  earlier attempt is killed when the next attempt starts, so every attempt
+  gets a fresh association.
 - `isWifiOn()` on PocketBook means "connected", not "radio powered" — the
   radio can be on with `isWifiOn()` false, which is exactly the bug scenario.
   The footer icon therefore also checks IFF_UP on the interface. The Wi-Fi
