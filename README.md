@@ -11,9 +11,9 @@ plus a couple of things around it:
 - `2-pocketbook-wifi-silent-connect.lua` — connect to a known network in a
   background worker. Starting the agent and associating are separate so a
   resident `net on` process cannot block the connection. Automatic attempts
-  get 10 seconds, extended to 30 while an association is still running (a
-  slow DHCP lease). Within the first 10 seconds an association that exits
-  without connecting is retried once. An explicit Wi-Fi toggle or BookOrbit
+  get 10 seconds, extended to 60 while an association is still running (a
+  slow DHCP lease). An association that exits without connecting is retried
+  once, if the retry can start within 40 seconds. An explicit Wi-Fi toggle or BookOrbit
   sync may open the system picker after 15 seconds. `wifi-connect.log` keeps
   the netagent output of recent attempts, plus processes, agent status and a
   scan of the networks in range for a slow or failed one.
@@ -78,7 +78,9 @@ Things that took a while to figure out:
   freezes the UI. Spawn them in the background and poll `QueryNetwork()`
   instead. `net off` and `status` print and exit, those are fine.
 - A failed `connect_silent` runs for about 28 seconds and exits with status
-  11 (`last_connection_error=-36` in `netagent status`). One left over from an
+  11. `last_connection_error` in `netagent status` uses the `NET_E*` codes
+  from the SDK's `inkview.h`: -36 is `NET_EDHCP` (no lease), -27 is
+  `NET_ETIMEOUT`. One left over from an
   earlier attempt is killed when the next attempt starts, so every attempt
   gets a fresh association.
 - `isWifiOn()` on PocketBook means "connected", not "radio powered" — the
