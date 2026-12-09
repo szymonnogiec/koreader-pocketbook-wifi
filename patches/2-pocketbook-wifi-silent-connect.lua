@@ -112,9 +112,15 @@ local function ensureWorker(args)
 end
 
 -- Record the network stack and the networks in range while the radio is on.
+-- A failed attempt can have a lease and still not connect. The address,
+-- routes, ARP table and a gateway ping show where it stopped.
 local function dumpNetworkState()
     local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc' | grep -v grep;"
-        .. " timeout 5 " .. NETAGENT .. " status; timeout 10 " .. NETAGENT .. " wscanx | head -n 20; }"
+        .. " timeout 5 " .. NETAGENT .. " status; timeout 5 wpa_cli status;"
+        .. " ifconfig eth0; route -n; cat /proc/net/arp;"
+        .. " gw=$(route -n | awk '$1 == \"0.0.0.0\" { print $2; exit }');"
+        .. " [ -n \"$gw\" ] && timeout 5 ping -c 2 -W 1 \"$gw\";"
+        .. " timeout 10 " .. NETAGENT .. " wscanx | head -n 20; }"
         .. LOG_REDIRECT)
     if pid then track("state dump", pid) end
 end

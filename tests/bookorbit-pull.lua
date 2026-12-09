@@ -10,15 +10,20 @@ local tasks = {}
 local function runTasks()
     local due = tasks
     tasks = {}
-    for _, fn in ipairs(due) do fn() end
+    for _, task in ipairs(due) do
+        if not task.cancelled then task.fn(unpack(task.args)) end
+    end
 end
 
 local ui = {}
 function ui:scheduleIn(_, fn, ...)
-    local args = { ... }
-    table.insert(tasks, function() fn(unpack(args)) end)
+    table.insert(tasks, { fn = fn, args = { ... } })
 end
-function ui:unschedule() end
+function ui:unschedule(fn)
+    for _, task in ipairs(tasks) do
+        if task.fn == fn then task.cancelled = true end
+    end
+end
 function ui:show() end
 function ui:close() end
 function ui:isWidgetShown() return false end
@@ -88,6 +93,8 @@ plugin:requestProgressPull(false, false, "network_connected")
 assert(pulls[1] == "network_connected")
 coordinator.on_idle()
 runTasks()
+assert(net.offs == 0, "keep the connection for a moment after the pull")
+runTasks()
 assert(net.offs == 1, "turn Wi-Fi off after the pull")
 
 -- Closing the cover only pushes.
@@ -114,6 +121,14 @@ assert(net.offs == 3)
 assert(plugin:shouldSkipAutoSyncOffline("reader_ready") == true and net.connects == 4)
 net:connect()
 runTasks()
+assert(net.offs == 3, "still connected while lingering")
+
+-- Closing the cover right after reuses the connection and then turns it off.
+plugin:requestLifecycleOutboxDrain("suspend", false)
+assert(net.connects == 4, "no reconnect for a sleep sync seconds later")
+runTasks()
+assert(net.offs == 4, "a sleep sync turns Wi-Fi off without lingering")
+
 plugin.ui = { document = nil }
 assert(plugin:shouldSkipAutoSyncOffline("resume") == true and net.connects == 4)
 
