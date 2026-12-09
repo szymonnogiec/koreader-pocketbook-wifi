@@ -11,8 +11,9 @@ plus a couple of things around it:
 - `2-pocketbook-wifi-silent-connect.lua` — connect to a known network in a
   background worker. Starting the agent and associating are separate so a
   resident `net on` process cannot block the connection. Automatic attempts
-  share a 10-second budget, including at most one retry if association exits
-  without connecting. An explicit Wi-Fi toggle or BookOrbit sync may open
+  get 10 seconds, extended to 30 while an association is still running (a
+  slow DHCP lease), with at most one retry if association exits without
+  connecting. An explicit Wi-Fi toggle or BookOrbit sync may open
   the system picker after 15 seconds. `wifi-connect.log` keeps the netagent
   output of recent attempts, plus a process and agent status dump after a
   failed one.

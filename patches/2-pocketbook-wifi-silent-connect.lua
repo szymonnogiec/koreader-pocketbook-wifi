@@ -32,6 +32,9 @@ local LOG_LIMIT = 64 * 1024
 local now = time.boottime_or_monotonic
 local BACKGROUND_TIMEOUT = 10
 local INTERACTIVE_TIMEOUT = 15
+-- udhcpc runs with -t 4 -T 3, so a slow lease alone can take over 12 seconds.
+-- On the InkPad 4 it often did right after the cover closed.
+local ASSOCIATION_TIMEOUT = time.s(30)
 local STARTUP_GRACE = time.s(1)
 local RETRY_DELAY = time.s(4)
 local STALE_WORKER = time.s(60)
@@ -58,7 +61,7 @@ local function startProcess(command)
         local log = io.open(CONNECT_LOG, "a")
         if log then
             local name = command:match("netagent ([%w_ ]-)%s*>>") or command
-            log:write(name, " exited with status ", tostring(status), "\n")
+            log:write(os.date("[%H:%M:%S] "), name, " exited with status ", tostring(status), "\n")
             log:close()
         end
     end)
@@ -94,7 +97,7 @@ end
 local function runningWorkers()
     local names = {}
     for args in pairs(workers) do
-        if workerRunning(args) then table.insert(names, args) end
+        if args ~= "state dump" and workerRunning(args) then table.insert(names, args) end
     end
     return #names > 0 and table.concat(names, ", ") or "none"
 end
@@ -118,7 +121,7 @@ end
 -- Record the state of the network stack next to the netagent output.
 local function dumpNetworkState()
     local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc|dhcp' | grep -v grep;"
-        .. " ls /sys/class/net; timeout 5 " .. NETAGENT .. " status; }" .. LOG_REDIRECT)
+        .. " cat /sys/class/net/eth0/operstate; timeout 5 " .. NETAGENT .. " status; }" .. LOG_REDIRECT)
     if pid then track("state dump", pid) end
 end
 
@@ -178,7 +181,10 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
             appendLog("connected after", time.to_s(elapsed), "seconds")
             if keepWifiAlive then keepWifiAlive() end
             if complete_callback then complete_callback() end
-        elseif elapsed < timeout then
+        -- Nobody waits on a background connection. Past its budget, keep
+        -- waiting while an association runs or the retry is still untried.
+        elseif elapsed < timeout or (not interactive and elapsed < ASSOCIATION_TIMEOUT
+                and (associating or attempts == 1)) then
             -- net on can stay resident as the agent. Give it time to start
             -- and run association independently of its eventual exit.
             local ready = attempts == 0 and (not starting_agent or elapsed >= STARTUP_GRACE)

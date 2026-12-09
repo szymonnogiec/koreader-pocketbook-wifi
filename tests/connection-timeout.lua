@@ -113,6 +113,8 @@ assert(resident.running[1] and resident.commands[2] == "connect_silent",
 resident:pollAt(6000000)
 assert(#resident.commands == 2, "do not start a second association while one is running")
 resident:pollAt(10000000)
+assert(resident.disconnected == 0, "keep waiting while association runs")
+resident:pollAt(30000000)
 assert(resident.disconnected == 1 and resident.running[1] and resident.running[2]
     and next(resident.killed) == nil, "a timeout must not kill netagent")
 assert(resident.commands[3] and resident.commands[3]:find("status", 1, true), "dump the network state")
@@ -129,6 +131,20 @@ resident.started_at = resident.now
 resident:pollAt(1000000)
 assert(resident.killed[2] and not resident.killed[1], "kill a stuck association, never the agent")
 assert(resident.commands[4] == "connect_silent")
+
+-- A slow lease: association outlives the normal budget, fails, and the
+-- retry connects.
+local slow = startAttempt(false, { ["net on"] = true, connect_silent = true })
+slow:pollAt(1000000)
+slow:pollAt(10000000)
+assert(slow.disconnected == 0 and #slow.commands == 2)
+slow.running[2] = nil
+slow:pollAt(14000000)
+assert(slow.commands[3] == "connect_silent", "retry after a failed association")
+slow:pollAt(20000000)
+slow.connected = true
+slow:pollAt(20500000)
+assert(slow.completed == 1 and slow.disconnected == 0)
 
 local timed_out = startAttempt(false)
 timed_out:pollAt(500000)
@@ -152,6 +168,8 @@ awaiting_route:pollAt(9000000)
 assert(awaiting_route.completed == 1 and awaiting_route.disconnected == 0)
 
 local cancelled = startAttempt(true)
+cancelled:pollAt(500000)
+cancelled:pollAt(4500000)
 cancelled:pollAt(14999999)
 assert(cancelled.picker_opened == 0)
 cancelled:pollAt(15000000)
