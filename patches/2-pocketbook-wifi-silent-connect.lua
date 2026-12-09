@@ -2,10 +2,9 @@
 -- NetConnectSilent can block the InkPad 4 for 20-28 seconds per call.
 -- Run the known-network netagent commands in background workers instead.
 --
--- Workers are not killed when an attempt ends: SIGKILL can stop netagent
--- halfway through its work. A pending association is left to the turn-off
--- sequence. Only an association still running a minute later is killed, so
--- a stuck one cannot block later attempts.
+-- A pending association is left running when an attempt ends. The next
+-- attempt replaces it: it was started before the radio was powered off and
+-- on again, and a leftover one blocked a manual sync for its whole budget.
 
 local Device = require("device")
 if not Device:isPocketBook() or not Device:hasWifiToggle() then return end
@@ -37,7 +36,6 @@ local INTERACTIVE_TIMEOUT = 15
 local ASSOCIATION_TIMEOUT = time.s(30)
 local STARTUP_GRACE = time.s(1)
 local RETRY_DELAY = time.s(4)
-local STALE_WORKER = time.s(60)
 local POLL_SECONDS = 0.5
 local REAP_SECONDS = 2
 
@@ -78,7 +76,7 @@ local function reapWorkers()
 end
 
 local function track(args, pid)
-    workers[args] = { pid = pid, started_at = now() }
+    workers[args] = { pid = pid }
     if not reaping then
         reaping = true
         UIManager:scheduleIn(REAP_SECONDS, reapWorkers)
@@ -102,26 +100,19 @@ local function runningWorkers()
     return #names > 0 and table.concat(names, ", ") or "none"
 end
 
--- Start a netagent command unless an earlier one is still running.
--- net on may stay resident as the agent and is never killed. An association
--- still running after STALE_WORKER is assumed stuck.
+-- Start a netagent command unless one is still running. net on may stay
+-- resident as the agent.
 local function ensureWorker(args)
-    local worker = workers[args]
-    if worker and workerRunning(args) then
-        if args == "net on" or now() - worker.started_at < STALE_WORKER then return end
-        appendLog("killing", args, "after", time.to_s(now() - worker.started_at), "seconds")
-        logger.warn("PocketBook Wi-Fi: killing a stale netagent", args)
-        ffiutil.terminateSubProcess(worker.pid)
-        workers[args] = nil
-    end
+    if workerRunning(args) then return end
     local pid = startProcess("exec " .. NETAGENT .. " " .. args .. LOG_REDIRECT)
     if pid then track(args, pid) end
 end
 
--- Record the state of the network stack next to the netagent output.
+-- Record the network stack and the networks in range while the radio is on.
 local function dumpNetworkState()
-    local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc|dhcp' | grep -v grep;"
-        .. " cat /sys/class/net/eth0/operstate; timeout 5 " .. NETAGENT .. " status; }" .. LOG_REDIRECT)
+    local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc' | grep -v grep;"
+        .. " timeout 5 " .. NETAGENT .. " status; timeout 10 " .. NETAGENT .. " wscanx | head -n 20; }"
+        .. LOG_REDIRECT)
     if pid then track("state dump", pid) end
 end
 
@@ -164,10 +155,17 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
     local started_at = now()
     local timeout = time.s(interactive and INTERACTIVE_TIMEOUT or BACKGROUND_TIMEOUT)
 
+    if workerRunning("connect_silent") then
+        logger.info("PocketBook Wi-Fi: replacing the association of an earlier attempt")
+        appendLog("killing connect_silent of an earlier attempt")
+        ffiutil.terminateSubProcess(workers.connect_silent.pid)
+        workers.connect_silent = nil
+    end
     inkview.WiFiPower(1)
     ensureWorker("net on")
     local attempts = 0
     local retry_at
+    local dumped = false
 
     poll_connection = function()
         local elapsed = now() - started_at
@@ -182,9 +180,13 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
             if keepWifiAlive then keepWifiAlive() end
             if complete_callback then complete_callback() end
         -- Nobody waits on a background connection. Past its budget, keep
-        -- waiting while an association runs or the retry is still untried.
-        elseif elapsed < timeout or (not interactive and elapsed < ASSOCIATION_TIMEOUT
-                and (associating or attempts == 1)) then
+        -- waiting while an association runs.
+        elseif elapsed < timeout
+                or (not interactive and associating and elapsed < ASSOCIATION_TIMEOUT) then
+            if elapsed >= timeout and not dumped then
+                dumped = true
+                dumpNetworkState()
+            end
             -- net on can stay resident as the agent. Give it time to start
             -- and run association independently of its eventual exit.
             local ready = attempts == 0 and (not starting_agent or elapsed >= STARTUP_GRACE)
@@ -203,7 +205,7 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
                 "connect_silent running =", associating, "attempts =", attempts)
             appendLog("no connection after", time.to_s(elapsed), "seconds, associated =",
                 tostring(self:isWifiOn()))
-            dumpNetworkState()
+            if not dumped then dumpNetworkState() end
             if interactive then
                 logger.info("PocketBook Wi-Fi: opening the system network picker")
                 originalTurnOn(self, function()
