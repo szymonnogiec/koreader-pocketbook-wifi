@@ -14,6 +14,8 @@ local function startAttempt(interactive, resident)
         connected = false,
         associated = false,
         disconnected = 0,
+        aborted = 0,
+        power_on = 0,
         picker_opened = 0,
         completed = 0,
         commands = {},
@@ -39,7 +41,10 @@ local function startAttempt(interactive, resident)
     function network:isConnected() return state.connected end
     function network:isWifiOn() return state.associated or state.connected end
     function network:turnOffWifi() state.disconnected = state.disconnected + 1 end
-    function network:_abortWifiConnection() self:turnOffWifi() end
+    function network:_abortWifiConnection()
+        state.aborted = state.aborted + 1
+        self:turnOffWifi()
+    end
     function network:turnOnWifi(callback)
         state.picker_opened = state.picker_opened + 1
         if callback then callback() end
@@ -79,7 +84,9 @@ local function startAttempt(interactive, resident)
         end,
     }
     package.loaded["libs/libkoreader-lfs"] = { attributes = function() end }
-    package.loaded["ffi/inkview"] = { WiFiPower = function() end }
+    package.loaded["ffi/inkview"] = {
+        WiFiPower = function(on) if on == 1 then state.power_on = state.power_on + 1 end end,
+    }
     package.loaded.logger = { info = function() end, warn = function() end }
     package.loaded.userpatch = { getUpValue = function() end }
 
@@ -104,6 +111,7 @@ joined.connected = true
 joined:pollAt(2750000)
 assert(joined.completed == 1 and joined.disconnected == 0)
 
+-- Neither netagent command ever exits: two tries with a power cycle between.
 local resident = startAttempt(false, { ["net on"] = true, connect_silent = true })
 resident:pollAt(500000)
 assert(#resident.commands == 1 and resident.commands[1] == "net on")
@@ -113,80 +121,72 @@ assert(resident.running[1] and resident.commands[2] == "connect_silent",
 resident:pollAt(6000000)
 assert(#resident.commands == 2, "do not start a second association while one is running")
 resident:pollAt(10000000)
-assert(resident.disconnected == 0, "keep waiting while association runs")
-assert(resident.commands[3] and resident.commands[3]:find("wscanx", 1, true),
-    "dump the network state while the radio is on")
-resident:pollAt(30000000)
-assert(resident.disconnected == 0)
-resident:pollAt(60000000)
-assert(resident.disconnected == 1 and resident.running[1] and resident.running[2]
-    and next(resident.killed) == nil, "a timeout must not kill netagent")
-assert(#resident.commands == 3, "dump once")
+assert(resident.commands[3]:find("wscanx", 1, true) and resident.disconnected == 0,
+    "dump the network state while the radio is still on")
+resident:pollAt(10500000)
+assert(resident.killed[2] and not resident.killed[1], "end the association, never the agent")
+assert(resident.disconnected == 1 and resident.aborted == 0 and resident.power_on == 2,
+    "power the radio off and on for the second try")
+resident:pollAt(11500000)
+assert(resident.commands[4] == "connect_silent", "the second try associates again")
+resident:pollAt(20400000)
+assert(resident.aborted == 0)
+resident:pollAt(20500000)
+assert(resident.commands[5]:find("wscanx", 1, true))
+resident:pollAt(21000000)
+assert(resident.killed[4] and resident.aborted == 1 and resident.disconnected == 2 and resident.picker_opened == 0,
+    "give up after the second try")
+assert(not resident.killed[1], "net on is never killed")
 
--- The next attempt keeps the agent and replaces the leftover association.
-resident.now = resident.started_at + 70000000
-resident.network:turnOnWifi(nil, false)
-resident.started_at = resident.now
-assert(resident.killed[2] and not resident.killed[1], "replace the association, never the agent")
-resident:pollAt(1000000)
-assert(#resident.commands == 4 and resident.commands[4] == "connect_silent")
+-- The second try connects.
+local second = startAttempt(false, { ["net on"] = true, connect_silent = true })
+second:pollAt(1000000)
+second:pollAt(10000000)
+second:pollAt(10500000)
+second:pollAt(11500000)
+second.connected = true
+second:pollAt(13000000)
+assert(second.completed == 1 and second.aborted == 0 and second.disconnected == 1)
 
--- A slow lease outlives the normal budget and connects.
-local slow = startAttempt(false, { ["net on"] = true, connect_silent = true })
-slow:pollAt(1000000)
-slow:pollAt(10000000)
-slow:pollAt(20000000)
-slow.connected = true
-slow:pollAt(20500000)
-assert(slow.completed == 1 and slow.disconnected == 0)
+-- An association that exits without connecting ends the try early.
+local early = startAttempt(false)
+early:pollAt(500000)
+assert(early.commands[2] == "connect_silent")
+early:pollAt(1000000)
+early:pollAt(1999999)
+assert(#early.commands == 2, "allow a moment for the connection to show up")
+early:pollAt(2000000)
+assert(early.commands[3]:find("wscanx", 1, true))
+early:pollAt(2500000)
+assert(early.disconnected == 1 and early.power_on == 2)
 
--- A failed lease ends the association after about 28 seconds; one retry.
-local failed = startAttempt(false, { ["net on"] = true, connect_silent = true })
-failed:pollAt(1000000)
-failed:pollAt(10000000)
-failed.running[2] = nil
-failed:pollAt(28000000)
-assert(failed.disconnected == 0 and failed.commands[4] == "connect_silent", "retry after a failed lease")
-failed:pollAt(40000000)
-failed.connected = true
-failed:pollAt(40500000)
-assert(failed.completed == 1 and failed.disconnected == 0)
-
--- No retry that could not finish before the cap.
-local late = startAttempt(false, { ["net on"] = true, connect_silent = true })
-late:pollAt(1000000)
-late:pollAt(10000000)
-late.running[2] = nil
-late:pollAt(45000000)
-assert(late.disconnected == 1 and #late.commands == 3, "no retry after LAST_RETRY")
-
-local timed_out = startAttempt(false)
-timed_out:pollAt(500000)
-assert(timed_out.commands[2] == "connect_silent")
-timed_out:pollAt(4499999)
-assert(#timed_out.commands == 2)
-timed_out:pollAt(4500000)
-assert(timed_out.commands[3] == "connect_silent")
-timed_out:pollAt(9999999)
-assert(timed_out.disconnected == 0 and #timed_out.commands == 3)
-timed_out:pollAt(10000000)
-assert(timed_out.disconnected == 1 and timed_out.picker_opened == 0 and next(timed_out.killed) == nil)
-
+-- Associated and waiting for a route: no early end, the full budget.
 local awaiting_route = startAttempt(false)
 awaiting_route:pollAt(500000)
 awaiting_route.associated = true
 awaiting_route:pollAt(8000000)
-assert(#awaiting_route.commands == 2 and awaiting_route.completed == 0, "allow DHCP time")
+awaiting_route:pollAt(9500000)
+assert(awaiting_route.disconnected == 0 and #awaiting_route.commands == 2, "allow DHCP time")
 awaiting_route.connected = true
-awaiting_route:pollAt(9000000)
+awaiting_route:pollAt(9900000)
 assert(awaiting_route.completed == 1 and awaiting_route.disconnected == 0)
 
-local cancelled = startAttempt(true)
-cancelled:pollAt(500000)
-cancelled:pollAt(4500000)
+-- A turn-off in the middle of a try leaves the association; the next
+-- attempt replaces it.
+local interrupted = startAttempt(false, { ["net on"] = true, connect_silent = true })
+interrupted:pollAt(1000000)
+interrupted.network:turnOffWifi()
+interrupted.network:turnOnWifi(nil, false)
+assert(interrupted.killed[2] and not interrupted.killed[1])
+
+-- A manual sync gets one 15-second try, then the picker.
+local cancelled = startAttempt(true, { ["net on"] = true, connect_silent = true })
+cancelled:pollAt(1000000)
 cancelled:pollAt(14999999)
 assert(cancelled.picker_opened == 0)
 cancelled:pollAt(15000000)
-assert(cancelled.picker_opened == 1 and cancelled.disconnected == 1 and cancelled.completed == 0)
+cancelled:pollAt(15500000)
+assert(cancelled.picker_opened == 1 and cancelled.power_on == 1 and cancelled.completed == 0)
+assert(cancelled.aborted == 1, "a cancelled picker turns Wi-Fi off")
 io.open = open
 print("Connection deadline checks passed")

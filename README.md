@@ -11,13 +11,12 @@ plus a couple of things around it:
 - `2-pocketbook-wifi-silent-connect.lua` — connect to a known network in a
   background worker. Starting the agent and associating are separate so a
   resident `net on` process cannot block the connection. Automatic attempts
-  get 10 seconds, extended to 60 while an association is still running (a
-  slow DHCP lease). An association that exits without connecting is retried
-  once, if the retry can start within 40 seconds. An explicit Wi-Fi toggle or BookOrbit
-  sync may open the system picker after 15 seconds. `wifi-connect.log` keeps
-  the netagent output of recent attempts. For a slow or failed attempt it
-  also records processes, agent and `wpa_cli` status, the address, routes,
-  ARP table, a ping of the gateway and a scan of the networks in range.
+  get two tries of 10 seconds with a radio power cycle in between. An
+  explicit Wi-Fi toggle or BookOrbit sync gets one 15-second try, then the
+  system picker. `wifi-connect.log` keeps the netagent output of recent
+  attempts. For each failed try it also records processes, agent status,
+  `iwconfig` (the AP), the address, routes, ARP table, a ping of the gateway
+  and a scan of the networks in range.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
 - `2-pocketbook-net-diag.lua` — throwaway probe that dumps the state of the
@@ -83,9 +82,10 @@ Things that took a while to figure out:
 - A failed `connect_silent` runs for about 28 seconds and exits with status
   11. `last_connection_error` in `netagent status` uses the `NET_E*` codes
   from the SDK's `inkview.h`: -36 is `NET_EDHCP` (no lease), -27 is
-  `NET_ETIMEOUT`. One left over from an
-  earlier attempt is killed when the next attempt starts, so every attempt
-  gets a fresh association.
+  `NET_ETIMEOUT`. On the InkPad 4 a second `connect_silent` on the same
+  radio session never connected (0 of 14), so a try ends its association and
+  the next try powers the radio off and on first. Successful connects took at
+  most 8 seconds (48 of 48).
 - `isWifiOn()` on PocketBook means "connected", not "radio powered" — the
   radio can be on with `isWifiOn()` false, which is exactly the bug scenario.
   The footer icon therefore also checks IFF_UP on the interface. The Wi-Fi

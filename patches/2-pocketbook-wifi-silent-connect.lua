@@ -2,9 +2,11 @@
 -- NetConnectSilent can block the InkPad 4 for 20-28 seconds per call.
 -- Run the known-network netagent commands in background workers instead.
 --
--- A pending association is left running when an attempt ends. The next
--- attempt replaces it: it was started before the radio was powered off and
--- on again, and a leftover one blocked a manual sync for its whole budget.
+-- On the InkPad 4 every one of 48 connects finished within 8 seconds. A
+-- second connect_silent on the same radio session never connected (0 of 14).
+-- A new connection after the radio was powered off and on usually did. So a
+-- background connect gets two tries of 10 seconds with a radio power cycle in
+-- between, instead of waiting on one association.
 
 local Device = require("device")
 if not Device:isPocketBook() or not Device:hasWifiToggle() then return end
@@ -31,14 +33,10 @@ local LOG_LIMIT = 64 * 1024
 local now = time.boottime_or_monotonic
 local BACKGROUND_TIMEOUT = 10
 local INTERACTIVE_TIMEOUT = 15
--- udhcpc runs with -t 4 -T 3, so a slow lease alone can take over 12 seconds.
--- When no lease comes, connect_silent gives up after about 28 seconds with
--- NET_EDHCP (-36 in inkview.h). The next DHCP attempt usually got one, so a
--- background attempt retries once if that can still start by LAST_RETRY.
-local ASSOCIATION_TIMEOUT = time.s(60)
-local LAST_RETRY = time.s(40)
+local BACKGROUND_TRIES = 2
 local STARTUP_GRACE = time.s(1)
-local RETRY_DELAY = time.s(4)
+-- connect_silent exits just before the connection shows up.
+local EXIT_GRACE = time.s(1)
 local POLL_SECONDS = 0.5
 local REAP_SECONDS = 2
 
@@ -111,18 +109,26 @@ local function ensureWorker(args)
     if pid then track(args, pid) end
 end
 
--- Record the network stack and the networks in range while the radio is on.
--- A failed attempt can have a lease and still not connect. The address,
+-- Record the network stack, the AP and the networks in range while the radio
+-- is on. A failed try can have a lease and still not connect. The address,
 -- routes, ARP table and a gateway ping show where it stopped.
 local function dumpNetworkState()
     local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc' | grep -v grep;"
-        .. " timeout 5 " .. NETAGENT .. " status; timeout 5 wpa_cli status;"
+        .. " timeout 5 " .. NETAGENT .. " status; iwconfig eth0;"
         .. " ifconfig eth0; route -n; cat /proc/net/arp;"
         .. " gw=$(route -n | awk '$1 == \"0.0.0.0\" { print $2; exit }');"
         .. " [ -n \"$gw\" ] && timeout 5 ping -c 2 -W 1 \"$gw\";"
         .. " timeout 10 " .. NETAGENT .. " wscanx | head -n 20; }"
         .. LOG_REDIRECT)
     if pid then track("state dump", pid) end
+end
+
+local function stopAssociation(reason)
+    if not workerRunning("connect_silent") then return end
+    logger.info("PocketBook Wi-Fi: killing connect_silent,", reason)
+    appendLog("killing connect_silent,", reason)
+    ffiutil.terminateSubProcess(workers.connect_silent.pid)
+    workers.connect_silent = nil
 end
 
 local function stopPolling()
@@ -163,74 +169,86 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
     -- can be seconds old by the time the cover event starts a connection.
     local started_at = now()
     local timeout = time.s(interactive and INTERACTIVE_TIMEOUT or BACKGROUND_TIMEOUT)
+    local max_tries = interactive and 1 or BACKGROUND_TRIES
+    local tries = 0
+    local try_started_at, associating_since, exited_at, failed
 
-    if workerRunning("connect_silent") then
-        logger.info("PocketBook Wi-Fi: replacing the association of an earlier attempt")
-        appendLog("killing connect_silent of an earlier attempt")
-        ffiutil.terminateSubProcess(workers.connect_silent.pid)
-        workers.connect_silent = nil
+    local function startTry()
+        tries = tries + 1
+        try_started_at = now()
+        associating_since, exited_at, failed = nil, nil, false
+        stopAssociation("left over from an earlier attempt")
+        inkview.WiFiPower(1)
+        ensureWorker("net on")
     end
-    inkview.WiFiPower(1)
-    ensureWorker("net on")
-    local attempts = 0
-    local retry_at
-    local dumped = false
+
+    local function giveUp()
+        poll_connection = nil
+        if interactive then
+            logger.info("PocketBook Wi-Fi: opening the system network picker")
+            originalTurnOn(self, function()
+                -- The PocketBook backend also calls back when the picker
+                -- was cancelled. In that case skip the connectivity wait.
+                if not self:isWifiOn() then
+                    abortConnection(self)
+                elseif complete_callback then
+                    complete_callback()
+                end
+            end, interactive)
+        else
+            abortConnection(self)
+        end
+    end
 
     poll_connection = function()
-        local elapsed = now() - started_at
-        local starting_agent = workerRunning("net on")
-        local associating = workerRunning("connect_silent")
+        local elapsed = now() - try_started_at
         -- Check the route as well as association so a missing DHCP lease
         -- cannot turn this into a second, 45-second connectivity wait.
         if self:isConnected() then
             poll_connection = nil
-            logger.info("PocketBook Wi-Fi: connected in", time.to_s(elapsed), "seconds")
-            appendLog("connected after", time.to_s(elapsed), "seconds")
+            logger.info("PocketBook Wi-Fi: connected in", time.to_s(now() - started_at), "seconds, try", tries)
+            appendLog("connected after", time.to_s(now() - started_at), "seconds, try", tries)
             if keepWifiAlive then keepWifiAlive() end
             if complete_callback then complete_callback() end
-        -- Nobody waits on a background connection. Past its budget, keep
-        -- waiting while an association runs or its retry can still start.
-        elseif elapsed < timeout or (not interactive and elapsed < ASSOCIATION_TIMEOUT
-                and (associating or (attempts == 1 and elapsed < LAST_RETRY))) then
-            if elapsed >= timeout and not dumped then
-                dumped = true
-                dumpNetworkState()
+            return
+        end
+        if failed then
+            -- Let the state dump finish while the radio is still on.
+            if workerRunning("state dump") then
+                UIManager:scheduleIn(POLL_SECONDS, poll_connection)
+                return
             end
-            -- net on can stay resident as the agent. Give it time to start
-            -- and run association independently of its eventual exit.
-            local ready = attempts == 0 and (not starting_agent or elapsed >= STARTUP_GRACE)
-            local retry = attempts == 1 and not associating and elapsed >= retry_at
-                and elapsed < LAST_RETRY
-            if (ready or retry) and not self:isWifiOn() then
-                attempts = attempts + 1
-                retry_at = elapsed + RETRY_DELAY
-                logger.info("PocketBook Wi-Fi: starting known-network association, attempt", attempts)
+            stopAssociation("try " .. tries .. " failed")
+            if tries >= max_tries then return giveUp() end
+            appendLog("powering the radio off and on for try", tries + 1)
+            originalTurnOff(self)
+            startTry()
+            UIManager:scheduleIn(POLL_SECONDS, poll_connection)
+            return
+        end
+
+        -- net on can stay resident as the agent. Give it time to start and
+        -- run association independently of its eventual exit.
+        if not associating_since then
+            if not self:isWifiOn() and (not workerRunning("net on") or elapsed >= STARTUP_GRACE) then
+                associating_since = elapsed
+                logger.info("PocketBook Wi-Fi: starting known-network association, try", tries)
                 ensureWorker("connect_silent")
             end
-            UIManager:scheduleIn(POLL_SECONDS, poll_connection)
-        else
-            poll_connection = nil
-            logger.info("PocketBook Wi-Fi: no connection after", time.to_s(elapsed), "seconds,",
-                "associated =", self:isWifiOn(), "net on running =", starting_agent,
-                "connect_silent running =", associating, "attempts =", attempts)
-            appendLog("no connection after", time.to_s(elapsed), "seconds, associated =",
-                tostring(self:isWifiOn()))
-            if not dumped then dumpNetworkState() end
-            if interactive then
-                logger.info("PocketBook Wi-Fi: opening the system network picker")
-                originalTurnOn(self, function()
-                    -- The PocketBook backend also calls back when the picker
-                    -- was cancelled. In that case skip the connectivity wait.
-                    if not self:isWifiOn() then
-                        abortConnection(self)
-                    elseif complete_callback then
-                        complete_callback()
-                    end
-                end, interactive)
-            else
-                abortConnection(self)
-            end
+        elseif not exited_at and not workerRunning("connect_silent") then
+            exited_at = elapsed
         end
+        if elapsed >= timeout
+                or (exited_at and not self:isWifiOn() and elapsed - exited_at >= EXIT_GRACE) then
+            failed = true
+            logger.info("PocketBook Wi-Fi: no connection in try", tries, "after", time.to_s(elapsed),
+                "seconds, associated =", self:isWifiOn(), "connect_silent exited =", exited_at ~= nil)
+            appendLog("no connection in try", tries, "after", time.to_s(elapsed), "seconds, associated =",
+                tostring(self:isWifiOn()))
+            dumpNetworkState()
+        end
+        UIManager:scheduleIn(POLL_SECONDS, poll_connection)
     end
+    startTry()
     UIManager:scheduleIn(POLL_SECONDS, poll_connection)
 end
