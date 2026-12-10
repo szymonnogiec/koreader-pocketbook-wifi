@@ -15,7 +15,7 @@ plus a couple of things around it:
   explicit Wi-Fi toggle or BookOrbit sync gets one 15-second try, then the
   system picker. `wifi-connect.log` keeps the netagent output of recent
   attempts. For each failed try it also records processes, agent status,
-  `iwconfig` (the AP), the address, routes, ARP table, a ping of the gateway
+  the address, routes, ARP table, a ping of the gateway
   and a scan of the networks in range.
 - `2-menu-footer-wifi-icon.lua` — Wi-Fi status icon next to the clock/battery
   in the menu footer, based on the actual radio state.
@@ -83,9 +83,13 @@ Things that took a while to figure out:
   11. `last_connection_error` in `netagent status` uses the `NET_E*` codes
   from the SDK's `inkview.h`: -36 is `NET_EDHCP` (no lease), -27 is
   `NET_ETIMEOUT`. On the InkPad 4 a second `connect_silent` on the same
-  radio session never connected (0 of 14), so a try ends its association and
-  the next try powers the radio off and on first. Successful connects took at
-  most 8 seconds (48 of 48).
+  radio session never connected (0 of 14), so the next try powers the radio
+  off and on first. Successful connects took at most 8 seconds (48 of 48).
+- `connect_silent` runs as root: a kill from KOReader only reaches the
+  wrapper, and netagent keeps running. While it runs, `WiFiPower(1)` blocked
+  the UI for 18 seconds. The patch therefore never kills it and waits, up to
+  25 seconds, for it to exit before powering the radio on or opening the
+  picker.
 - `isWifiOn()` on PocketBook means "connected", not "radio powered" — the
   radio can be on with `isWifiOn()` false, which is exactly the bug scenario.
   The footer icon therefore also checks IFF_UP on the interface. The Wi-Fi
