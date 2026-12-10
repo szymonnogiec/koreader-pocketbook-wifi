@@ -7,6 +7,10 @@
 -- A new connection after the radio was powered off and on usually did. So a
 -- background connect gets two tries of 10 seconds with a radio power cycle in
 -- between, instead of waiting on one association.
+--
+-- connect_silent runs as root and survives a kill from KOReader. While it
+-- runs, WiFiPower(1) blocks the UI (18 s seen) and the picker competes with
+-- it. So a try that needs the radio on first waits for it to exit.
 
 local Device = require("device")
 if not Device:isPocketBook() or not Device:hasWifiToggle() then return end
@@ -37,6 +41,8 @@ local BACKGROUND_TRIES = 2
 local STARTUP_GRACE = time.s(1)
 -- connect_silent exits just before the connection shows up.
 local EXIT_GRACE = time.s(1)
+-- A failed connect_silent exits 20-29 s after it started.
+local ASSOCIATION_EXIT_WAIT = time.s(25)
 local POLL_SECONDS = 0.5
 local REAP_SECONDS = 2
 
@@ -109,26 +115,18 @@ local function ensureWorker(args)
     if pid then track(args, pid) end
 end
 
--- Record the network stack, the AP and the networks in range while the radio
+-- Record the network stack and the networks in range while the radio
 -- is on. A failed try can have a lease and still not connect. The address,
 -- routes, ARP table and a gateway ping show where it stopped.
 local function dumpNetworkState()
     local pid = startProcess("{ ps | grep -E 'wpa_supplicant|netagent|udhcpc' | grep -v grep;"
-        .. " timeout 5 " .. NETAGENT .. " status; iwconfig eth0;"
+        .. " timeout 5 " .. NETAGENT .. " status;"
         .. " ifconfig eth0; route -n; cat /proc/net/arp;"
         .. " gw=$(route -n | awk '$1 == \"0.0.0.0\" { print $2; exit }');"
         .. " [ -n \"$gw\" ] && timeout 5 ping -c 2 -W 1 \"$gw\";"
         .. " timeout 10 " .. NETAGENT .. " wscanx | head -n 20; }"
         .. LOG_REDIRECT)
     if pid then track("state dump", pid) end
-end
-
-local function stopAssociation(reason)
-    if not workerRunning("connect_silent") then return end
-    logger.info("PocketBook Wi-Fi: killing connect_silent,", reason)
-    appendLog("killing connect_silent,", reason)
-    ffiutil.terminateSubProcess(workers.connect_silent.pid)
-    workers.connect_silent = nil
 end
 
 local function stopPolling()
@@ -172,14 +170,21 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
     local max_tries = interactive and 1 or BACKGROUND_TRIES
     local tries = 0
     local try_started_at, associating_since, exited_at, failed
+    local after_association, waiting_since
 
     local function startTry()
         tries = tries + 1
-        try_started_at = now()
         associating_since, exited_at, failed = nil, nil, false
-        stopAssociation("left over from an earlier attempt")
         inkview.WiFiPower(1)
         ensureWorker("net on")
+        try_started_at = now()
+    end
+
+    -- Run action once connect_silent has exited, or after ASSOCIATION_EXIT_WAIT.
+    local function afterAssociation(action)
+        if not workerRunning("connect_silent") then return action() end
+        appendLog("waiting for connect_silent to exit")
+        after_association, waiting_since = action, now()
     end
 
     local function giveUp()
@@ -201,7 +206,6 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
     end
 
     poll_connection = function()
-        local elapsed = now() - try_started_at
         -- Check the route as well as association so a missing DHCP lease
         -- cannot turn this into a second, 45-second connectivity wait.
         if self:isConnected() then
@@ -212,20 +216,41 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
             if complete_callback then complete_callback() end
             return
         end
+        if after_association then
+            local waited = now() - waiting_since
+            if workerRunning("connect_silent") and waited < ASSOCIATION_EXIT_WAIT then
+                UIManager:scheduleIn(POLL_SECONDS, poll_connection)
+                return
+            end
+            appendLog("connect_silent", workerRunning("connect_silent") and "still running" or "exited",
+                "after waiting", time.to_s(waited), "seconds")
+            local action = after_association
+            after_association = nil
+            action()
+            if poll_connection then UIManager:scheduleIn(POLL_SECONDS, poll_connection) end
+            return
+        end
         if failed then
             -- Let the state dump finish while the radio is still on.
             if workerRunning("state dump") then
                 UIManager:scheduleIn(POLL_SECONDS, poll_connection)
                 return
             end
-            stopAssociation("try " .. tries .. " failed")
-            if tries >= max_tries then return giveUp() end
-            appendLog("powering the radio off and on for try", tries + 1)
-            originalTurnOff(self)
-            startTry()
-            UIManager:scheduleIn(POLL_SECONDS, poll_connection)
+            if tries < max_tries then
+                -- Waiting with the radio off costs nothing.
+                appendLog("powering the radio off and on for try", tries + 1)
+                originalTurnOff(self)
+                afterAssociation(startTry)
+            elseif interactive then
+                afterAssociation(giveUp)
+            else
+                return giveUp()
+            end
+            if poll_connection then UIManager:scheduleIn(POLL_SECONDS, poll_connection) end
             return
         end
+
+        local elapsed = now() - try_started_at
 
         -- net on can stay resident as the agent. Give it time to start and
         -- run association independently of its eventual exit.
@@ -249,6 +274,6 @@ function NetworkMgr:turnOnWifi(complete_callback, interactive)
         end
         UIManager:scheduleIn(POLL_SECONDS, poll_connection)
     end
-    startTry()
+    afterAssociation(startTry)
     UIManager:scheduleIn(POLL_SECONDS, poll_connection)
 end
