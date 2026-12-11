@@ -28,7 +28,9 @@ plus a couple of things around it:
   out of standby while the suspend sync runs and applies the configured Wi-Fi
   action after the queue settles. Except after a sleep sync, it keeps the
   connection 10 more seconds first, so closing the cover or opening a book
-  right after a sync reuses it instead of cycling the radio. If a gesture opens a position prompt, its
+  right after a sync reuses it instead of cycling the radio. Wi-Fi that
+  something else turned on, such as the BookOrbit catalog, is taken over the
+  same way when a book or the cover opens or closes. If a gesture opens a position prompt, its
   eventual upload can reconnect when the reader confirms. Pending snapshots
   remain in BookOrbit's outbox if the firmware suspends or shuts down before
   the transfer finishes.
