@@ -129,6 +129,23 @@ assert(net.connects == 4, "no reconnect for a sleep sync seconds later")
 runTasks()
 assert(net.offs == 4, "a sleep sync turns Wi-Fi off without lingering")
 
+-- The BookOrbit catalog leaves Wi-Fi on. Opening a book pulls over that
+-- connection and then turns it off.
+net.connected = true
+assert(plugin:shouldSkipAutoSyncOffline("reader_ready") == false)
+assert(net.connects == 4, "no reconnect while connected")
+runTasks()
+assert(net.offs == 4, "linger after the pull")
+runTasks()
+assert(net.offs == 5, "turn off a connection opened elsewhere after opening a book")
+
+-- Closing the cover with such a connection pushes over it and turns it off.
+net.connected = true
+plugin:requestLifecycleOutboxDrain("suspend", false)
+assert(net.connects == 4)
+runTasks()
+assert(net.offs == 6, "turn off a connection opened elsewhere on sleep")
+
 plugin.ui = { document = nil }
 assert(plugin:shouldSkipAutoSyncOffline("resume") == true and net.connects == 4)
 

@@ -138,7 +138,10 @@ end
 local function withWifi(source, action)
     if cycle and source == "suspend" then holdStandby(cycle) end
     if NetworkMgr:isConnected() then
-        if not cycle and source == "suspend" then startCycle(source, false) end
+        -- Nothing turns off Wi-Fi that the BookOrbit catalog or another
+        -- plugin turned on, and KOReader pings it every 30 s. Reading or
+        -- sleep takes it over and turns it off after its sync.
+        if not cycle and not action then startCycle(source, true) end
         if cycle then scheduleOff() end
         if action then return action.run() end
         return
@@ -288,12 +291,12 @@ local function patchPlugin(plugin)
 
     function plugin:shouldSkipAutoSyncOffline(event)
         if event == "network_disconnecting" and finishing_cycle then return true end
-        if NetworkMgr:isConnected() then return false end
+        local connected = NetworkMgr:isConnected()
         if (event == "reader_ready" or event == "resume") and self:isLoggedIn()
                 and self.ui and self.ui.document then
             connectForPull(event)
         end
-        return true
+        return not connected
     end
 
     -- A pull can be queued while online and run after the radio was turned off.
