@@ -24,7 +24,7 @@ local LINGER_SECONDS = 10
 local cycle
 local finishing_cycle = false
 local installed_turn_off = false
-local finishWhenIdle
+local finishWhenIdle, scheduleOff
 
 local function radioIsOn()
     if NetworkMgr:isWifiOn() then return true end
@@ -87,6 +87,19 @@ finishWhenIdle = function()
     for coordinator in pairs(cycle.coordinators) do
         if coordinator:isBusy() then return end
     end
+    if not cycle.retried and NetworkMgr:isConnected() then
+        -- BookOrbit retries a failed upload after a minute, when Wi-Fi is
+        -- already off. Try once more while still connected.
+        local plugin = PluginLoader:getPluginInstance("bookorbit")
+        if plugin and plugin.getLifecycleOutbox and plugin:getLifecycleOutbox():nextRetryAt() then
+            cycle.retried = true
+            local last_error = plugin.settings and plugin.settings.last_error
+            logger.info("BookOrbit Wi-Fi: sync failed, retrying:", last_error and last_error.code)
+            plugin:requestLifecycleOutboxDrain("retry", true)
+            scheduleOff()
+            return
+        end
+    end
     if not cycle.suspend and not cycle.lingered then
         cycle.lingered = true
         UIManager:scheduleIn(LINGER_SECONDS, finishWhenIdle)
@@ -107,7 +120,7 @@ finishWhenIdle = function()
     if not ok then logger.warn("BookOrbit Wi-Fi: could not finish the Wi-Fi action:", err) end
 end
 
-local function scheduleOff()
+scheduleOff = function()
     cycle.lingered = nil
     UIManager:unschedule(finishWhenIdle)
     UIManager:scheduleIn(cycle.suspend and 1 or 2, finishWhenIdle)
@@ -333,6 +346,12 @@ local function patchPlugin(plugin)
         function plugin:_onSuspend(...)
             local stats = self.ui and self.ui.statistics
             if stats and stats.insertDB then pcall(stats.insertDB, stats) end
+            -- In the file browser nothing is queued on sleep, but the sync of
+            -- the book just closed may still be running.
+            if cycle then
+                holdStandby(cycle)
+                scheduleOff()
+            end
             return original_suspend(self, ...)
         end
     end
