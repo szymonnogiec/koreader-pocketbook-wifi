@@ -28,8 +28,9 @@ function ui:show() end
 function ui:close() end
 function ui:isWidgetShown() return false end
 function ui:forceRePaint() end
-function ui:preventStandby() end
-function ui:allowStandby() end
+local standby_holds = 0
+function ui:preventStandby() standby_holds = standby_holds + 1 end
+function ui:allowStandby() standby_holds = standby_holds - 1 end
 
 local net = { connected = false, connects = 0, offs = 0 }
 function net:isConnected() return self.connected end
@@ -70,7 +71,6 @@ function coordinator:isBusy() return self.busy end
 local pulls = {}
 local plugin = {}
 function plugin:isLoggedIn() return true end
-function plugin:requestLifecycleOutboxDrain() end
 function plugin:submitSyncJob(job) job.run() end
 function plugin:getSyncCoordinator() return coordinator end
 function plugin:requestProgressPull(_, _, source)
@@ -79,7 +79,15 @@ function plugin:requestProgressPull(_, _, source)
 end
 function plugin:getProgress() end
 function plugin:updateProgress() end
-package.loaded.pluginloader = { getPluginInstance = function() return nil end }
+local outbox = {}
+function outbox:nextRetryAt() return self.retry_at end
+function plugin:getLifecycleOutbox() return outbox end
+function plugin:_onSuspend() end
+local drains = {}
+function plugin:requestLifecycleOutboxDrain(source, interactive)
+    if interactive then table.insert(drains, source) end
+end
+package.loaded.pluginloader = { getPluginInstance = function() return plugin end }
 
 dofile("patches/2-bookorbit-wifi-cycle.lua")
 hook(plugin)
@@ -146,8 +154,29 @@ assert(net.connects == 4)
 runTasks()
 assert(net.offs == 6, "turn off a connection opened elsewhere on sleep")
 
+-- A sleep sync that failed is retried once before Wi-Fi goes off.
+outbox.retry_at = 1
+plugin:requestLifecycleOutboxDrain("suspend", false)
+assert(net.connects == 5)
+net:connect()
+runTasks()
+assert(#drains == 1 and net.offs == 6, "retry a failed sync while still connected")
+runTasks()
+assert(#drains == 1 and net.offs == 7, "retry only once")
+outbox.retry_at = nil
+
 plugin.ui = { document = nil }
-assert(plugin:shouldSkipAutoSyncOffline("resume") == true and net.connects == 4)
+assert(plugin:shouldSkipAutoSyncOffline("resume") == true and net.connects == 5)
+
+-- Closing the cover in the file browser keeps the device awake for the sync
+-- of the book that was just closed.
+plugin:requestLifecycleOutboxDrain("close", false)
+assert(net.connects == 6)
+plugin:_onSuspend()
+assert(standby_holds == 1, "hold standby for a running close sync")
+net:connect()
+runTasks()
+assert(net.offs == 8 and standby_holds == 0, "turn off without lingering and allow sleep")
 
 io.open = open
 print("BookOrbit pull checks passed")
